@@ -1,0 +1,41 @@
+namespace vehicoule.sdk.smoke
+
+// Minimal manifest-only smoke plugin for Wave 1B conformance verification.
+// Responds to `method: "manifest"` with an embedded manifest JSON and
+// rejects everything else with `unsupported_format` — exactly the surface
+// the wasmi conformance runner exercises for a capability-less plugin.
+//
+// Build: see sdk/build.sh (wasm32-unknown-unknown, BLOOD_CPU=-mno-simd128).
+
+/// The embedded manifest returned for `method: "manifest"`.
+/// Must satisfy the runner's `Manifest` deserialization plus `httpAllowlist`.
+priv const SMOKE_MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.smoke\",\"name\":\"Smoke Test\",\"version\":\"0.1.0\",\"contractVersion\":\"1.0\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[],\"httpAllowlist\":[\"example.com\"]}"
+
+/// Maximum wire minor this plugin accepts (1.0 only for the smoke plugin).
+priv const MAX_MINOR: u64 = 0
+
+@export("vehicoule_invoke")
+pub fn invoke() -> i32 needs { vehicoule.sdk.extism.Host } {
+    let input = vehicoule.sdk.extism.read_input()
+    let response = match vehicoule.sdk.contract.parse_invoke_request(input.view_of(), MAX_MINOR) {
+        .Ok(req) => route(req)
+        .Err(e) => vehicoule.sdk.contract.err_envelope(
+            vehicoule.sdk.contract.FALLBACK_WIRE_VERSION,
+            e,
+        )
+    }
+    let bytes = std.bytes.of_str(response)
+    vehicoule.sdk.extism.set_output(bytes.view_of())
+    0
+}
+
+priv fn route(req: vehicoule.sdk.contract.InvokeRequest) -> str {
+    if req.method == "manifest" {
+        vehicoule.sdk.contract.ok_envelope(req.version, SMOKE_MANIFEST_JSON)
+    } else {
+        vehicoule.sdk.contract.err_envelope(
+            req.version,
+            vehicoule.sdk.contract.PluginError.unsupported("Unknown method"),
+        )
+    }
+}

@@ -1,0 +1,224 @@
+namespace vehicoule.sdk.contract_tests
+
+// Unit tests for sdk/contract.blood. Run with: blood test sdk/
+
+// ---- parse_retry_after_ms ---------------------------------------------------
+
+test "retry-after delta-seconds" {
+    assert vehicoule.sdk.contract.parse_retry_after_ms("30", .None) == .Some(30_000)
+    assert vehicoule.sdk.contract.parse_retry_after_ms("0", .None) == .Some(0)
+    assert vehicoule.sdk.contract.parse_retry_after_ms(" 42 ", .None) == .Some(42_000)
+}
+
+test "retry-after cap at 3.6M ms" {
+    assert vehicoule.sdk.contract.parse_retry_after_ms("999999", .None) == .Some(3_600_000)
+    assert vehicoule.sdk.contract.parse_retry_after_ms("3600", .None) == .Some(3_600_000)
+    assert vehicoule.sdk.contract.parse_retry_after_ms("3601", .None) == .Some(3_600_000)
+}
+
+test "retry-after negative and invalid" {
+    assert vehicoule.sdk.contract.parse_retry_after_ms("-5", .None) == .None
+    assert vehicoule.sdk.contract.parse_retry_after_ms("", .None) == .None
+    assert vehicoule.sdk.contract.parse_retry_after_ms("abc", .None) == .None
+    assert vehicoule.sdk.contract.parse_retry_after_ms("12345678901", .None) == .None
+    assert vehicoule.sdk.contract.parse_retry_after_ms("3.5", .None) == .None
+}
+
+test "retry-after IMF-fixdate" {
+    // 30 seconds between Date and Retry-After.
+    let now = vehicoule.sdk.contract.parse_imf_fixdate("Wed, 21 Oct 2015 07:28:00 GMT")
+    assert now == .Some(1_445_412_480)
+    assert vehicoule.sdk.contract.parse_retry_after_ms("Wed, 21 Oct 2015 07:28:30 GMT", now) == .Some(30_000)
+    // Date in the past -> zero.
+    assert vehicoule.sdk.contract.parse_retry_after_ms("Wed, 21 Oct 2015 07:27:00 GMT", now) == .Some(0)
+    // No reference time -> None.
+    assert vehicoule.sdk.contract.parse_retry_after_ms("Wed, 21 Oct 2015 07:28:30 GMT", .None) == .None
+}
+
+test "parse_imf_fixdate epoch and known value" {
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Jan 1970 00:00:00 GMT") == .Some(0)
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777)
+}
+
+test "parse_imf_fixdate rejects malformed" {
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 00 Jan 2024 00:00:00 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 32 Jan 2024 00:00:00 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Jan 2024 24:00:00 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Jan 2024 00:60:00 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Jan 2024 00:00:61 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Foo 2024 00:00:00 GMT") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("Thu, 01 Jan 2024 00:00:00 UTC") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("not a date") == .None
+    assert vehicoule.sdk.contract.parse_imf_fixdate("") == .None
+}
+
+test "parse_imf_fixdate leap year and leap second" {
+    let feb29 = vehicoule.sdk.contract.parse_imf_fixdate("Thu, 29 Feb 2024 00:00:00 GMT")
+    let mar01 = vehicoule.sdk.contract.parse_imf_fixdate("Fri, 01 Mar 2024 00:00:00 GMT")
+    assert feb29 is .Some(a) && mar01 is .Some(b) && b - a == 86_400
+    let leap_sec = vehicoule.sdk.contract.parse_imf_fixdate("Tue, 31 Dec 2024 23:59:60 GMT")
+    assert leap_sec is .Some(ls) && mar01 is .Some(m) && ls > m
+}
+
+// ---- negotiate_version -------------------------------------------------------
+
+test "negotiate accepts same major, minor up to max" {
+    assert vehicoule.sdk.contract.negotiate_version("1.0", 0) is .Ok(v) && v == "1.0"
+    assert vehicoule.sdk.contract.negotiate_version("1.0", 1) is .Ok(v) && v == "1.0"
+    assert vehicoule.sdk.contract.negotiate_version("1.1", 1) is .Ok(v) && v == "1.1"
+}
+
+test "negotiate rejects bad versions" {
+    for bad in ["1.2", "2.0", "0.9", "1", "1.", ".0", "01.0", "1.00", "1.0.0", "1.x", "", "1.-0"] {
+        assert vehicoule.sdk.contract.negotiate_version(bad, 1) is .Err(_)
+    }
+    assert vehicoule.sdk.contract.negotiate_version("1.1", 0) is .Err(_)
+}
+
+// ---- parse_invoke_request ----------------------------------------------------
+
+test "parse_invoke_request valid" {
+    let input = std.bytes.of_str("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":{}}")
+    let result = vehicoule.sdk.contract.parse_invoke_request(input.view_of(), 1)
+    assert result is .Ok(req) && req.version == "1.0" && req.method == "manifest" && req.params_json == "{}"
+}
+
+test "parse_invoke_request rejects bad version" {
+    let input = std.bytes.of_str("{\"contractVersion\":\"2.0\",\"method\":\"manifest\",\"params\":{}}")
+    assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), 1) is .Err(e) && e.code == .UnsupportedFormat
+}
+
+test "parse_invoke_request rejects non-object params" {
+    for bad_params in ["null", "123", "[]", "\"abc\""] {
+        let input = std.bytes.of_str("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":$bad_params}")
+        assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), 1) is .Err(e) && e.code == .UnsupportedFormat
+    }
+}
+
+test "parse_invoke_request rejects malformed JSON" {
+    let input = std.bytes.of_str("not json at all")
+    assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), 1) is .Err(_)
+}
+
+// ---- ErrorCode wire strings --------------------------------------------------
+
+test "ErrorCode wire strings" {
+    assert vehicoule.sdk.contract.ErrorCode.wire(.NoMatch) == "no_match"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.Unavailable) == "unavailable"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.Offline) == "offline"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.RateLimited) == "rate_limited"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.Transient) == "transient"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.UnsupportedFormat) == "unsupported_format"
+    assert vehicoule.sdk.contract.ErrorCode.wire(.PluginFailure) == "plugin_failure"
+}
+
+test "ErrorCode default_retryable" {
+    assert vehicoule.sdk.contract.ErrorCode.default_retryable(.RateLimited)
+    assert vehicoule.sdk.contract.ErrorCode.default_retryable(.Transient)
+    assert vehicoule.sdk.contract.ErrorCode.default_retryable(.Offline)
+    assert !vehicoule.sdk.contract.ErrorCode.default_retryable(.NoMatch)
+    assert !vehicoule.sdk.contract.ErrorCode.default_retryable(.UnsupportedFormat)
+}
+
+// ---- err_envelope omission of optional fields --------------------------------
+
+test "err_envelope omits None optional fields" {
+    let err = vehicoule.sdk.contract.PluginError.new(.NoMatch, "No lyrics found")
+    let json = vehicoule.sdk.contract.err_envelope("1.0", err)
+    assert json.contains("\"code\":\"no_match\"")
+    assert json.contains("\"message\":\"No lyrics found\"")
+    assert json.contains("\"contractVersion\":\"1.0\"")
+    assert json.contains("\"ok\":false")
+    assert !json.contains("retryAfterMs")
+    assert !json.contains("providerCode")
+    assert json.contains("\"retryable\":false")
+}
+
+test "err_envelope includes set optional fields" {
+    let err = vehicoule.sdk.contract.PluginError.rate_limited("Upstream rate limit exceeded", .Some(30_000))
+        .with_provider_code("HTTP_429")
+    let json = vehicoule.sdk.contract.err_envelope("1.0", err)
+    assert json.contains("\"code\":\"rate_limited\"")
+    assert json.contains("\"retryAfterMs\":30000")
+    assert json.contains("\"providerCode\":\"HTTP_429\"")
+    assert json.contains("\"retryable\":true")
+}
+
+test "err_envelope transient has no retryAfterMs when None" {
+    let err = vehicoule.sdk.contract.PluginError.transient("Upstream timeout")
+    let json = vehicoule.sdk.contract.err_envelope("1.0", err)
+    assert json.contains("\"code\":\"transient\"")
+    assert !json.contains("retryAfterMs")
+    assert !json.contains("providerCode")
+    assert json.contains("\"retryable\":true")
+}
+
+// ---- non_null vs absent ------------------------------------------------------
+
+test "non_null_str absent field is None" {
+    let cursor = std.json.Cursor.new(std.bytes.of_str("{\"a\":\"hello\"}").view_of())
+    let result = vehicoule.sdk.contract.non_null_str(cursor, "b") catch { std.json.Bad { .. } => return assert(false) }
+    assert result == .None
+}
+
+test "non_null_str present value is Some" {
+    let cursor = std.json.Cursor.new(std.bytes.of_str("{\"a\":\"hello\"}").view_of())
+    let result = vehicoule.sdk.contract.non_null_str(cursor, "a") catch { std.json.Bad { .. } => return assert(false) }
+    assert result == .Some("hello")
+}
+
+test "non_null_str explicit null is error" {
+    let cursor = std.json.Cursor.new(std.bytes.of_str("{\"a\":null}").view_of())
+    let caught = try {
+        let _ = vehicoule.sdk.contract.non_null_str(cursor, "a")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert caught
+}
+
+test "non_null_u64 absent and present" {
+    let cursor = std.json.Cursor.new(std.bytes.of_str("{\"n\":42}").view_of())
+    let absent = vehicoule.sdk.contract.non_null_u64(cursor, "missing") catch { std.json.Bad { .. } => return assert(false) }
+    assert absent == .None
+    let present = vehicoule.sdk.contract.non_null_u64(cursor, "n") catch { std.json.Bad { .. } => return assert(false) }
+    assert present == .Some(42)
+}
+
+test "non_null_u64 explicit null is error" {
+    let cursor = std.json.Cursor.new(std.bytes.of_str("{\"n\":null}").view_of())
+    let caught = try {
+        let _ = vehicoule.sdk.contract.non_null_u64(cursor, "n")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert caught
+}
+
+// ---- ok_envelope formatting --------------------------------------------------
+
+test "ok_envelope formats correctly" {
+    let json = vehicoule.sdk.contract.ok_envelope("1.0", "{\"id\":\"org.example\"}")
+    assert json == "{\"contractVersion\":\"1.0\",\"ok\":true,\"result\":{\"id\":\"org.example\"}}"
+}
+
+test "ok_envelope trims result whitespace" {
+    let json = vehicoule.sdk.contract.ok_envelope("1.1", "  {\"a\":1}  ")
+    assert json == "{\"contractVersion\":\"1.1\",\"ok\":true,\"result\":{\"a\":1}}"
+}
+
+// ---- check_len / check_limit -------------------------------------------------
+
+test "check_len boundaries" {
+    assert vehicoule.sdk.contract.check_len("title", "abc", 3) is .Ok(_)
+    assert vehicoule.sdk.contract.check_len("title", "abcd", 3) is .Err(e) && e.code == .UnsupportedFormat
+}
+
+test "check_limit boundaries" {
+    assert vehicoule.sdk.contract.check_limit(1) is .Ok(v) && v == 1
+    assert vehicoule.sdk.contract.check_limit(50) is .Ok(v) && v == 50
+    assert vehicoule.sdk.contract.check_limit(0) is .Err(_)
+    assert vehicoule.sdk.contract.check_limit(51) is .Err(_)
+}
