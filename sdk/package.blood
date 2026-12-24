@@ -1,6 +1,5 @@
 Package {
     name: "vehicoule-plugin-sdk"
-    toolchain: "0.0.21"
     caps: []
     ffi: .Some { value: Ffi {
         symbols: [

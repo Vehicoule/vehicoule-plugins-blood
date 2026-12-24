@@ -1,0 +1,713 @@
+namespace vehicoule.plugins.lrclib
+
+// Blood port of org.vehicoule.lrclib v0.3.0 (Contract 1.0, capability "lyrics"),
+// mirroring vehicule-plugins/plugins/lrclib/src/lib.rs on top of sdk/.
+//
+// Intentional fixes vs the Rust reference (tracked in the root README.md):
+// - G1/C2: the album-retry pair is pinned by unit tests — a 404 when an album
+//   was supplied retries exactly once without album_name; a second 404 maps to
+//   no_match / TrackNotFound after exactly two requests, never a third.
+// - R1: the query still carries artists[0], but ALL requested artists are
+//   validated against the response artist's credits() decomposition; a
+//   mismatched artist rejects the record as no_match / ARTIST_MISMATCH.
+//
+// normalize() folds ASCII + Latin-1 Supplement + Latin Extended-A exactly like
+// Rust's char::to_lowercase (verified exhaustively for U+0000..=U+017F,
+// including the U+0130 two-scalar expansion). Code points at U+0180 and above
+// are left unfolded where Rust would fold them (Latin Extended-B, Greek,
+// Cyrillic, ...): a safe-direction approximation that can only reject matches
+// the reference would accept, never accept ones it would reject. The
+// whitespace set matches Rust's char::is_whitespace exactly.
+//
+// Build: see build.sh (wasm32-unknown-unknown, BLOOD_CPU=-mno-simd128).
+
+// ---- Constants -----------------------------------------------------------------
+
+/// Embedded manifest, mirroring vehicule-plugins/plugins/lrclib/manifest.json.
+priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.lrclib\",\"name\":\"LRCLIB Lyrics\",\"version\":\"0.3.0\",\"description\":\"Plain and time-synced LRC lyrics from LRCLIB matched on title, artist, album, and duration (±2 s).\",\"license\":\"MIT\",\"contractVersion\":\"1.0\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"lyrics\"],\"httpAllowlist\":[\"lrclib.net\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
+
+priv const USER_AGENT: str = "Vehicoule-LRCLIB/0.3.0 (Vehicoule)"
+
+/// Maximum duration delta between the requested track and the returned record (±2 s).
+priv const MAX_DURATION_DELTA_MS: u64 = 2_000
+priv const MAX_DURATION_SECS: f64 = 86_400.0
+/// Bounds on request fields, response payloads, and returned text.
+priv const MAX_FIELD_BYTES: u64 = 512
+priv const MAX_LYRICS_BYTES: u64 = 262_144
+priv const MAX_LRCLIB_RESPONSE_BYTES: u64 = 1_048_576
+priv const MAX_LRCLIB_ERROR_BYTES: u64 = 4_096
+priv const MAX_ERROR_NAME_BYTES: u64 = 64
+/// Wire-version ceiling: dispatch_minor accepts 1.0 only.
+priv const MAX_MINOR: u64 = 0
+
+/// Word-level collaboration separators, in the Rust reference's order.
+priv const WORD_SEPS: [str; 9] = ["&", "and", "feat.", "feat", "ft.", "featuring", "with", "x", "vs."]
+
+// ---- Types ----------------------------------------------------------------------
+
+/// Length-capped upstream string: the oversized case stays distinct from absent
+/// so a present-but-dropped field is never read as a missing one.
+pub enum BoundedStr {
+    Value(str)
+    TooLarge
+}
+
+/// Decoded LRCLIB `/api/get` record; bounded fields stay as BoundedStr.
+pub struct LrclibRecord {
+    pub id: u64
+    pub track_name: BoundedStr
+    pub artist_name: BoundedStr
+    pub album_name: Option<BoundedStr>
+    pub duration: Option<f64>
+    pub instrumental: bool
+    pub has_word_sync: Option<bool>
+    pub plain_lyrics: Option<BoundedStr>
+    pub synced_lyrics: Option<BoundedStr>
+}
+
+/// Outcome of one LRCLIB GET, mirroring the Rust FetchOutcome.
+pub enum FetchOutcome {
+    Found(LrclibRecord)
+    NotFound(vehicoule.sdk.contract.PluginError)
+    Err(vehicoule.sdk.contract.PluginError)
+}
+
+/// Parsed `lyrics` params (LyricsInput in the Rust contract crate).
+pub struct LyricsInput {
+    pub title: str
+    pub artists: Vec<str>
+    pub album: Option<str>
+    pub duration_ms: Option<u64>
+    pub isrc: Option<str>
+}
+
+/// `lyrics` result. Optional fields are omitted, never emitted as explicit null
+/// (canonical JSON profile), matching the Blood-rewrite additive notice.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LyricsOutput {
+    pub provider_id: str
+    pub track_name: str
+    pub artist_name: str
+    @std.Json(omit_empty: true)
+    pub album_name: Option<str>
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64>
+    pub instrumental: bool
+    @std.Json(omit_empty: true)
+    pub plain_lyrics: Option<str>
+    @std.Json(omit_empty: true)
+    pub synced_lyrics: Option<str>
+    @std.Json(omit_empty: true)
+    pub has_word_sync: Option<bool>
+}
+
+// ---- URL encoding ----------------------------------------------------------------
+
+/// Percent-encodes one query component like the Rust reference: unreserved
+/// ASCII (alphanumerics and - _ . ~) pass through, space becomes '+', every
+/// other UTF-8 byte becomes %XX with uppercase hex.
+priv fn percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.text.with_capacity(s.len() + 16)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(hex.byte(((b >> 4) & 0xF).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(hex.byte((b & 0xF).to_u64()).to_u32()))
+        }
+    }
+    out
+}
+
+/// Builds the /api/get URL. The album is trimmed and dropped when blank; the
+/// duration is appended only when the caller passed one.
+priv fn build_get_url(track_name: str, artist_name: str, album_name: Option<str>, duration_secs: Option<u64>) -> str {
+    let url = std.text.with_capacity(256)
+    url.push("https://lrclib.net/api/get?track_name=")
+    url.push(percent_encode(track_name))
+    url.push("&artist_name=")
+    url.push(percent_encode(artist_name))
+    if album_name is .Some(album) {
+        let trimmed = album.trim()
+        if !trimmed.is_empty() {
+            url.push("&album_name=")
+            url.push(percent_encode(trimmed))
+        }
+    }
+    if duration_secs is .Some(secs) {
+        url.push("&duration=")
+        std.text.push_u64(mut url, secs)
+    }
+    url
+}
+
+// ---- Normalization and credits ----------------------------------------------------
+
+/// Unicode White_Space, matching Rust's char::is_whitespace exactly.
+priv fn is_whitespace(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+/// Single-scalar lowercase, exact vs Rust's char::to_lowercase for
+/// U+0000..=U+017F (ASCII, Latin-1 Supplement, Latin Extended-A). Higher code
+/// points pass through unfolded (see the header note).
+priv fn to_lower_char(c: u32) -> u32 {
+    if c >= 0x41 && c <= 0x5A { return c + 0x20 }
+    if c >= 0xC0 && c <= 0xD6 { return c + 0x20 }
+    if c >= 0xD8 && c <= 0xDE { return c + 0x20 }
+    if c >= 0x100 && c <= 0x12F && c % 2 == 0 && c != 0x130 { return c + 1 }
+    if c >= 0x132 && c <= 0x137 && c % 2 == 0 { return c + 1 }
+    if c >= 0x139 && c <= 0x148 && c % 2 == 1 { return c + 1 }
+    if c >= 0x14A && c <= 0x177 && c % 2 == 0 { return c + 1 }
+    if c == 0x178 { return 0xFF }
+    if c >= 0x179 && c <= 0x17E && c % 2 == 1 { return c + 1 }
+    c
+}
+
+/// Pushes the lowercase form of one scalar; U+0130 expands to two scalars
+/// exactly like Rust's to_lowercase.
+priv fn push_lower(mut out: str, c: u32) {
+    if c == 0x130 {
+        std.text.push_scalar(mut out, 0x69)
+        std.text.push_scalar(mut out, 0x307)
+        return
+    }
+    std.text.push_scalar(mut out, to_lower_char(c))
+}
+
+/// Normalized comparison form: Unicode lowercase, whitespace collapsed to
+/// single spaces. No other folding (mirrors the Rust reference).
+priv fn normalize(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let pushed = false
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = std.text.decode_char(s, i)
+        if is_whitespace(d.c) {
+            i += d.len
+        } else {
+            if pushed { out.push(" ") }
+            pushed = true
+            let in_word = true
+            while in_word && i < len {
+                let d2 = std.text.decode_char(s, i)
+                if is_whitespace(d2.c) {
+                    in_word = false
+                } else {
+                    push_lower(mut out, d2.c)
+                    i += d2.len
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalized artist credit split into its explicit collaboration components
+/// in a single pass (mirrors the Rust reference byte-for-byte).
+priv fn credits(s: str) -> Vec<str> {
+    let n = normalize(s)
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let len = n.len()
+    while i < len {
+        let b = n.byte(i)
+        let sep: Option<(u64, u64)> = .None
+        if b == ',' || b == ';' || b == '/' {
+            sep = .Some((i, i + 1))
+        } else {
+            let leading_space = i == 0 || n.byte(i - 1) == ' '
+            if leading_space {
+                for word_sep in WORD_SEPS {
+                    if std.text.matches_at(n, i, word_sep) {
+                        let after = i + word_sep.len()
+                        if after == len || n.byte(after) == ' ' {
+                            let consume_from = if i > 0 { i - 1 } else { i }
+                            let consume_to = if after < len { after + 1 } else { after }
+                            sep = .Some((consume_from, consume_to))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if sep is .Some((seg_end, next_start)) {
+            let part = n[start..seg_end].trim()
+            if !part.is_empty() { out.push(part) }
+            start = next_start
+            i = next_start
+        } else {
+            let d = std.text.decode_char(n, i)
+            i += d.len
+        }
+    }
+    let tail = n[start..len].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+// ---- Error mapping -----------------------------------------------------------------
+
+/// LRCLIB's error `name` (e.g. TrackNotFound), kept only when it is a short
+/// ASCII identifier; upstream text is never echoed.
+priv fn parse_error_name(body: [u8]) -> Option<str> {
+    if body.len() > MAX_LRCLIB_ERROR_BYTES { return .None }
+    let cursor = std.json.Cursor.new(body)
+    let name_opt = cursor.opt_str("name") catch { std.json.Bad { .. } => return .None }
+    let .Some(name) = name_opt else { return .None }
+    if name.is_empty() || name.len() > MAX_ERROR_NAME_BYTES { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return .None }
+    }
+    .Some(name)
+}
+
+/// Finds a response header value by case-insensitive name in the headers JSON
+/// object the host returns from http_headers.
+priv fn find_header(headers_json: str, name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(headers_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let found: Option<str> = .None
+    let scanning = true
+    while scanning {
+        let next = c.next_field() catch { std.json.Bad { .. } => return .None }
+        if next is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => return .None }
+            if std.text.eq_ignore_ascii_case(key, name) {
+                let v = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+                found = .Some(v)
+                scanning = false
+            }
+        } else {
+            scanning = false
+        }
+    }
+    found
+}
+
+/// Parses Retry-After from the response headers (delta-seconds, or an
+/// IMF-fixdate measured against the Date header), capped at 3_600_000 ms.
+priv fn retry_after_ms_from(headers_json: str) -> Option<u64> {
+    let value = find_header(headers_json, "retry-after")
+    let .Some(v) = value else { return .None }
+    let now: Option<i64> = .None
+    let date = find_header(headers_json, "date")
+    if date is .Some(d) {
+        now = vehicoule.sdk.contract.parse_imf_fixdate(d)
+    }
+    vehicoule.sdk.contract.parse_retry_after_ms(v, now)
+}
+
+/// Maps an LRCLIB HTTP failure to the shared error table (mirrors the Rust
+/// map_lrclib_error): 404 → no_match, 429 → rate_limited + Retry-After,
+/// 400 → unsupported_format, 401/403 → unavailable, 5xx → transient with
+/// Retry-After when present, anything else → transient.
+priv fn map_lrclib_error(status: i32, headers_json: str, body: [u8]) -> vehicoule.sdk.contract.PluginError {
+    let parsed = parse_error_name(body)
+    let provider_code = if parsed is .Some(name) { name } else { "HTTP_$status" }
+    let detail = "LRCLIB returned HTTP $status"
+    let retry_after = retry_after_ms_from(headers_json)
+    if status == 404 {
+        vehicoule.sdk.contract.PluginError.no_match(detail.clone()).with_provider_code(provider_code)
+    } else if status == 429 {
+        vehicoule.sdk.contract.PluginError.rate_limited(detail.clone(), retry_after).with_provider_code(provider_code)
+    } else if status == 400 {
+        vehicoule.sdk.contract.PluginError.unsupported(detail.clone()).with_provider_code(provider_code)
+    } else if status == 401 || status == 403 {
+        vehicoule.sdk.contract.PluginError.unavailable(detail.clone()).with_provider_code(provider_code)
+    } else if status >= 500 && status <= 599 {
+        let e = vehicoule.sdk.contract.PluginError.transient(detail.clone())
+        e.retry_after_ms = retry_after
+        e.with_provider_code(provider_code)
+    } else {
+        vehicoule.sdk.contract.PluginError.transient(detail.clone()).with_provider_code(provider_code)
+    }
+}
+
+// ---- Record decoding ----------------------------------------------------------------
+
+/// Optional bounded string field: absent or null → .None, fit → .Some(Value),
+/// oversized → .Some(TooLarge), wrong type → Bad (decode failure).
+priv fn bounded_opt_str(cursor: std.json.Cursor, key: str, max_bytes: u64) -> Option<BoundedStr> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null { return .None }
+    let s = fc.as_str()?
+    if s.len() > max_bytes { return .Some(.TooLarge) }
+    .Some(.Value(s))
+}
+
+/// Required bounded string field: absent, null, or wrong type → Bad.
+priv fn bounded_req_str(cursor: std.json.Cursor, key: str, max_bytes: u64) -> BoundedStr fails { std.json.Bad } {
+    let fc = cursor.field(key)?
+    let s = fc.as_str()?
+    if s.len() > max_bytes { return .TooLarge }
+    .Value(s)
+}
+
+/// Optional f64 field: absent or null → .None, number → .Some, wrong type → Bad.
+priv fn opt_f64_field(cursor: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null { return .None }
+    .Some(fc.as_f64()?)
+}
+
+/// Bool field defaulting to false: absent → false, null or wrong type → Bad.
+priv fn bool_field_default(cursor: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return false }
+    fc.as_bool()?
+}
+
+/// Optional bool field: absent or null → .None, bool → .Some, wrong type → Bad.
+priv fn opt_bool_field(cursor: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null { return .None }
+    .Some(fc.as_bool()?)
+}
+
+/// Malformed upstream payload: transient with a vetted providerCode, never an
+/// empty ok (CONTRACT.md §4).
+priv fn malformed(code: str) -> vehicoule.sdk.contract.PluginError {
+    vehicoule.sdk.contract.PluginError.transient("Unexpected upstream response shape").with_provider_code(code.clone())
+}
+
+/// Decodes one /api/get record body with the Rust reference's bounds.
+priv fn decode_record(body: [u8]) -> Result<LrclibRecord, vehicoule.sdk.contract.PluginError> {
+    if body.len() > MAX_LRCLIB_RESPONSE_BYTES {
+        return .Err(malformed("LRCLIB_TOO_LARGE"))
+    }
+    let cursor = std.json.Cursor.new(body)
+    let rec = decode_record_cursor(cursor) catch { std.json.Bad { .. } =>
+        return .Err(malformed("LRCLIB_DECODE"))
+    }
+    .Ok(rec)
+}
+
+priv fn decode_record_cursor(cursor: std.json.Cursor) -> LrclibRecord fails { std.json.Bad } {
+    let id = cursor.field("id")?.as_u64()?
+    let track_name = bounded_req_str(cursor, "trackName", MAX_FIELD_BYTES)?
+    let artist_name = bounded_req_str(cursor, "artistName", MAX_FIELD_BYTES)?
+    let album_name = bounded_opt_str(cursor, "albumName", MAX_FIELD_BYTES)?
+    let duration = opt_f64_field(cursor, "duration")?
+    let instrumental = bool_field_default(cursor, "instrumental")?
+    let has_word_sync = opt_bool_field(cursor, "hasWordSync")?
+    let plain_lyrics = bounded_opt_str(cursor, "plainLyrics", MAX_LYRICS_BYTES)?
+    let synced_lyrics = bounded_opt_str(cursor, "syncedLyrics", MAX_LYRICS_BYTES)?
+    LrclibRecord {
+        id: id,
+        track_name: track_name,
+        artist_name: artist_name,
+        album_name: album_name,
+        duration: duration,
+        instrumental: instrumental,
+        has_word_sync: has_word_sync,
+        plain_lyrics: plain_lyrics,
+        synced_lyrics: synced_lyrics,
+    }
+}
+
+// ---- Record validation and output -----------------------------------------------------
+
+/// no_match with a vetted mismatch providerCode.
+priv fn mismatch(code: str, msg: str) -> vehicoule.sdk.contract.PluginError {
+    vehicoule.sdk.contract.PluginError.no_match(msg.clone()).with_provider_code(code.clone())
+}
+
+/// Required record field: an oversized value is a decode failure, not a mismatch.
+priv fn decode_required(move b: BoundedStr) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    match b {
+        .Value(s) => .Ok(s)
+        .TooLarge => .Err(malformed("LRCLIB_DECODE"))
+    }
+}
+
+/// Optional album: oversized → decode failure; blank after trim → absent.
+priv fn decode_album(move b: Option<BoundedStr>) -> Result<Option<str>, vehicoule.sdk.contract.PluginError> {
+    match b {
+        .None => .Ok(.None)
+        .Some(.TooLarge) => .Err(malformed("LRCLIB_DECODE"))
+        .Some(.Value(s)) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .Ok(.None) } else { .Ok(.Some(trimmed)) }
+        }
+    }
+}
+
+/// Optional lyrics field: oversized → unavailable / LYRICS_TOO_LARGE; blank
+/// after trim → absent; otherwise the original text is kept untrimmed.
+priv fn extract_lyrics(move b: Option<BoundedStr>) -> Result<Option<str>, vehicoule.sdk.contract.PluginError> {
+    match b {
+        .None => .Ok(.None)
+        .Some(.TooLarge) => .Err(
+            vehicoule.sdk.contract.PluginError.unavailable("LRCLIB lyrics exceed the size limit")
+                .with_provider_code("LYRICS_TOO_LARGE"),
+        )
+        .Some(.Value(s)) => {
+            if s.trim().is_empty() { .Ok(.None) } else { .Ok(.Some(s)) }
+        }
+    }
+}
+
+/// Validates a decoded record against the request and builds the output.
+///
+/// R1 fix: every requested artist (non-blank after trim) must match the whole
+/// response credit or one explicit credits() component; any mismatch rejects
+/// the record as no_match / ARTIST_MISMATCH.
+priv fn record_to_output(move rec: LrclibRecord, title: str, artists: [str], requested_duration_ms: Option<u64>) -> Result<LyricsOutput, vehicoule.sdk.contract.PluginError> {
+    let id = rec.id
+    let track_name = decode_required(move rec.track_name)?
+    let artist_name = decode_required(move rec.artist_name)?
+    let album_name = decode_album(move rec.album_name)?
+    let duration = rec.duration
+    let instrumental = rec.instrumental
+    let has_word_sync = rec.has_word_sync
+    let plain_lyrics = extract_lyrics(move rec.plain_lyrics)?
+    let synced_lyrics = extract_lyrics(move rec.synced_lyrics)?
+
+    if normalize(track_name) != normalize(title) {
+        return .Err(mismatch("TITLE_MISMATCH", "LRCLIB record title does not match the request"))
+    }
+
+    let resp_norm = normalize(artist_name)
+    let resp_credits = credits(artist_name)
+    for requested in artists {
+        let trimmed = requested.trim()
+        if !trimmed.is_empty() {
+            let req_norm = normalize(trimmed)
+            if resp_norm != req_norm && !resp_credits.contains(req_norm) {
+                return .Err(mismatch("ARTIST_MISMATCH", "LRCLIB record artist does not match the request"))
+            }
+        }
+    }
+
+    let record_duration_ms: Option<u64> = .None
+    if duration is .Some(d) {
+        if std.f64.is_finite(d) && d >= 0.0 && d <= MAX_DURATION_SECS {
+            record_duration_ms = .Some(std.f64.round(d * 1000.0).to_u64())
+        }
+    }
+    if requested_duration_ms is .Some(req_ms) {
+        if record_duration_ms is .Some(rec_ms) {
+            let diff = if req_ms > rec_ms { req_ms - rec_ms } else { rec_ms - req_ms }
+            if diff > MAX_DURATION_DELTA_MS {
+                return .Err(mismatch("DURATION_MISMATCH", "LRCLIB record duration is outside the ±2 s tolerance"))
+            }
+        } else {
+            return .Err(mismatch("DURATION_UNKNOWN", "LRCLIB record has no usable duration"))
+        }
+    }
+
+    if !instrumental && plain_lyrics.is_none() && synced_lyrics.is_none() {
+        return .Err(mismatch("EMPTY_LYRICS", "LRCLIB record has neither lyrics nor an instrumental marker"))
+    }
+
+    .Ok(LyricsOutput {
+        provider_id: "${id}",
+        track_name: track_name,
+        artist_name: artist_name,
+        album_name: album_name,
+        duration_ms: record_duration_ms,
+        instrumental: instrumental,
+        plain_lyrics: plain_lyrics,
+        synced_lyrics: synced_lyrics,
+        has_word_sync: has_word_sync,
+    })
+}
+
+// ---- Lyrics input parsing ---------------------------------------------------------------
+
+/// Optional string param: absent or null → .None (serde Option semantics),
+/// wrong type → Bad.
+priv fn opt_str_param(cursor: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null { return .None }
+    .Some(fc.as_str()?)
+}
+
+/// Optional u64 param: absent or null → .None, wrong type → Bad.
+priv fn opt_u64_param(cursor: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null { return .None }
+    .Some(fc.as_u64()?)
+}
+
+priv fn decode_lyrics_input(cursor: std.json.Cursor) -> LyricsInput fails { std.json.Bad } {
+    let title = cursor.field("title")?.as_str()?
+    let artists_cursor = cursor.field("artists")?
+    let artists = Vec.new<str>()
+    let scanning = true
+    while scanning {
+        let next = artists_cursor.next_elem()?
+        if next is .Some(elem) {
+            artists.push(elem.as_str()?)
+        } else {
+            scanning = false
+        }
+    }
+    let album = opt_str_param(cursor, "album")?
+    let duration_ms = opt_u64_param(cursor, "durationMs")?
+    let isrc = opt_str_param(cursor, "isrc")?
+    LyricsInput {
+        title: title,
+        artists: artists,
+        album: album,
+        duration_ms: duration_ms,
+        isrc: isrc,
+    }
+}
+
+/// Parses `lyrics` params; any shape violation is unsupported_format, matching
+/// the Rust respond() wrapper's "Invalid lyrics params".
+priv fn parse_lyrics_input(params_json: str) -> Result<LyricsInput, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(params_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let input = decode_lyrics_input(cursor) catch { std.json.Bad { .. } =>
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid lyrics params"))
+    }
+    .Ok(input)
+}
+
+// ---- Lyrics handling (G1/C2 album-retry) --------------------------------------------------
+
+/// Core lyrics flow with an injectable fetch, mirroring handle_lyrics_with.
+/// A 404 when an album was supplied retries exactly once without album_name;
+/// the retry's outcome (found, not-found, or error) is returned as-is, so the
+/// pair never exceeds two requests.
+priv fn handle_lyrics_with(move input: LyricsInput, fetch: str -> FetchOutcome) -> Result<LyricsOutput, vehicoule.sdk.contract.PluginError> {
+    let title = input.title.trim()
+    let first_artist = if input.artists.is_empty() { "" } else { input.artists[0].trim() }
+    if title.is_empty() || first_artist.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported(
+            "lyrics requires non-empty title and at least one artist",
+        ))
+    }
+    vehicoule.sdk.contract.check_len("title", title, MAX_FIELD_BYTES)?
+    vehicoule.sdk.contract.check_len("artist", first_artist, MAX_FIELD_BYTES)?
+    let album: Option<str> = .None
+    if input.album is .Some(a) {
+        let trimmed = a.trim()
+        if !trimmed.is_empty() {
+            vehicoule.sdk.contract.check_len("album", trimmed, MAX_FIELD_BYTES)?
+            album = .Some(trimmed)
+        }
+    }
+
+    // The query only carries a duration LRCLIB accepts (1..=3600 s); the match
+    // guard always uses the requested duration when one was given, in range or not.
+    let match_duration_ms = input.duration_ms
+    let duration_secs: Option<u64> = .None
+    if match_duration_ms is .Some(ms) {
+        if ms >= 1_000 && ms <= 3_600_000 {
+            duration_secs = .Some((ms + 500) / 1000)
+        }
+    }
+
+    let artists_view = input.artists.view_of()
+    let url = build_get_url(title, first_artist, album, duration_secs)
+    match fetch(url) {
+        .Found(rec) => record_to_output(move rec, title, artists_view, match_duration_ms)
+        .Err(e) => .Err(e)
+        .NotFound(e) => {
+            if album is .Some(_) {
+                let retry_url = build_get_url(title, first_artist, .None, duration_secs)
+                match fetch(retry_url) {
+                    .Found(rec) => record_to_output(move rec, title, artists_view, match_duration_ms)
+                    .NotFound(e2) => .Err(e2)
+                    .Err(e2) => .Err(e2)
+                }
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+// ---- HTTP --------------------------------------------------------------------------------
+
+/// Builds the http_request meta JSON: GET with the plugin's User-Agent and
+/// Accept headers, mirroring the Rust HttpRequest. The URL is percent-encoded
+/// ASCII plus fixed punctuation, so it never needs JSON escaping.
+priv fn request_meta_json(url: str) -> str {
+    "{\"url\":\"$url\",\"method\":\"GET\",\"headers\":{\"User-Agent\":\"$USER_AGENT\",\"Accept\":\"application/json\"}}"
+}
+
+/// One GET /api/get through the host, mirroring the Rust fetch_get: 404 is
+/// NotFound, other non-2xx is Err(mapped), transport failure is transient, and
+/// a 2xx body that fails to decode is Err(malformed).
+priv fn fetch_get(url: str) -> FetchOutcome needs { vehicoule.sdk.extism.Host } {
+    let meta = request_meta_json(url)
+    let resp_opt = vehicoule.sdk.extism.http_request(meta, [])
+    let .Some(resp) = resp_opt else {
+        return .Err(vehicoule.sdk.contract.PluginError.transient("HTTP error calling LRCLIB"))
+    }
+    let status = resp.status
+    if status == 404 {
+        return .NotFound(map_lrclib_error(status, resp.headers_json, resp.body.view_of()))
+    }
+    if status < 200 || status >= 300 {
+        return .Err(map_lrclib_error(status, resp.headers_json, resp.body.view_of()))
+    }
+    match decode_record(resp.body.view_of()) {
+        .Ok(rec) => .Found(rec)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---- Entry point ---------------------------------------------------------------------------------
+
+priv fn route(req: vehicoule.sdk.contract.InvokeRequest, fetch: str -> FetchOutcome) -> str {
+    if req.method == "manifest" {
+        vehicoule.sdk.contract.ok_envelope(req.version, MANIFEST_JSON)
+    } else if req.method == "lyrics" {
+        match parse_lyrics_input(req.params_json) {
+            .Ok(input) => match handle_lyrics_with(move input, fetch) {
+                .Ok(out) => vehicoule.sdk.contract.ok_envelope(req.version, std.json.encode(out))
+                .Err(e) => vehicoule.sdk.contract.err_envelope(req.version, e)
+            }
+            .Err(e) => vehicoule.sdk.contract.err_envelope(req.version, e)
+        }
+    } else {
+        vehicoule.sdk.contract.err_envelope(
+            req.version,
+            vehicoule.sdk.contract.PluginError.unsupported("Method is not supported by org.vehicoule.lrclib"),
+        )
+    }
+}
+
+/// Full invoke pipeline with an injectable fetch (unit tests script the HTTP
+/// layer; production passes fetch_get).
+priv fn invoke_bytes_with(raw_input: [u8], fetch: str -> FetchOutcome) -> str {
+    match vehicoule.sdk.contract.parse_invoke_request(raw_input, MAX_MINOR) {
+        .Ok(req) => route(req, fetch)
+        .Err(e) => vehicoule.sdk.contract.err_envelope(vehicoule.sdk.contract.FALLBACK_WIRE_VERSION, e)
+    }
+}
+
+@export("vehicoule_invoke")
+pub fn invoke() -> i32 needs { vehicoule.sdk.extism.Host } {
+    let input = vehicoule.sdk.extism.read_input()
+    let response = invoke_bytes_with(input.view_of(), { url => fetch_get(url) })
+    let bytes = std.bytes.of_str(response)
+    vehicoule.sdk.extism.set_output(bytes.view_of())
+    0
+}

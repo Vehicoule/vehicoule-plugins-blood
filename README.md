@@ -39,4 +39,4 @@ Private signing keys live strictly outside any repository. Nothing under `vehico
 
 ## Status
 
-Wave 0A (this scaffold): contract baseline, fixture copy, error-path specs, placeholders. Wave 1 will add the SDK (`sdk/extism.blood`, `sdk/contract.blood`); later waves port the plugins and the conformance runner.
+Wave 0A (scaffold): contract baseline, fixture copy, error-path specs, placeholders. Wave 1B: SDK (`sdk/extism.blood`, `sdk/contract.blood`) + smoke plugin proven against the real wasmi runner. **Wave 1E: `plugins/lrclib/` — `org.vehicoule.lrclib` v0.3.0 rewritten in Blood on top of `sdk/`, with the G1/C2 album-retry pair and R1 multi-artist validation pinned by unit tests and the module proven against the real wasmi conformance runner (8 checks).** The root `workspace.blood` (toolchain 0.0.21) groups `sdk` + `plugins/lrclib`; Wave 2 (`plugins/ytm/`) adds its member the same way.

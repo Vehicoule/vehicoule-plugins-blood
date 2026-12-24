@@ -1,6 +1,6 @@
 # `sdk/` — Blood plugin SDK
 
-Shared Blood modules that every Vehicoule plugin links against. Pinned to Blood **0.0.21** via `package.blood` (`toolchain: "0.0.21"`); bumping to 0.0.22 is a one-line change.
+Shared Blood modules that every Vehicoule plugin links against. Pinned to Blood **0.0.21** via the root `workspace.blood` (`toolchain: "0.0.21"`; the pin is root-only once a workspace exists, so it moved out of `package.blood` in Wave 1E); bumping to 0.0.22 is a one-line change.
 
 ## Files
 
@@ -53,3 +53,18 @@ The 6 checks: preflight, manifest bootstrap, 3x bad-version rejection (`2.0`, `1
 - **Closures can't live in locals**: extract helpers as `priv fn` instead.
 - **`u64` has no `.min()` method**: use `std.num.min(a, b)`.
 - **Blood runtime exports** (`memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`) appear alongside `vehicoule_invoke`; the runner's preflight only checks imports and the `vehicoule_invoke` export, so these are harmless.
+
+### Wave 1E additions (learned building plugins/lrclib — read before Wave 2)
+
+- **Workspaces**: cross-package `.Path` deps are refused outside a workspace ("declare both packages in a workspace at their common ancestor"). The root `workspace.blood` lists `members: ["sdk", "plugins/lrclib"]`; member `package.blood` files must NOT repeat `toolchain` (root-only field). A plugin depending on the SDK writes `Dep { name: "vehicoule-plugin-sdk", allow_ffi: true }` plus its own `ffi: Ffi { symbols: ["vehicoule_invoke"] }`; the SDK's `host.c` is then compiled and linked into the plugin's wasm automatically (verified: imports appear, dead-stripped when unused).
+- **Injectable fetch pattern**: a `priv fn handle(input, fetch: str -> FetchOutcome)` with no `needs` takes a plain closure; the production wrapper (`needs { Host }`) passes `{ url => fetch_get(url) }` and the effect check fires at the closure literal's enclosing definition (`service_wiring` if `needs` is missing). Tests pass pure mock closures. Closures CAN mutate captured locals (e.g. record request URLs into a `Vec`) — clone view params (`.clone()`) when pushing them.
+- **Match payloads borrow by default**: `match` on an owned local/temporary moves payloads out; `match` on a borrowed parameter yields views (`view_escapes` if returned). Take `move` params to own payloads; `move` is not allowed inside match patterns (`.Err(move e)` is a syntax error) — put it on the parameter.
+- **`assert x is .Ok(b)` bindings live only inside that expression** — use `let .Ok(b) = x else { return assert(false) }` to bind across statements.
+- **Array literals are fixed-size arrays** (`[str; 3]`), not `Vec`: no `.contains`/`.view_of`. Build `Vec.new<T>()` + `.push(...)`; tuple arrays need an explicit annotation (`let cases: [(u64, str); 6] = [...]`).
+- **`std.text.from_utf8` takes its argument by view** — call `std.text.from_utf8(b)`, not `from_utf8(move b)`.
+- **`catch` binds looser than `==`**: parenthesize `(f() catch { ... }) == v` or bind to a `let` first.
+- **`priv` items are visible to sibling files that share the same `namespace`** in the same package — test files use the implementation's namespace to test `priv` helpers without widening the API; `*_tests.blood` files are skipped by `blood build`.
+- **No Unicode lowercase in std**: `normalize` had to implement `char::to_lowercase` manually (ASCII + Latin-1 + Latin Extended-A ranges, exact vs Rust for U+0000..=U+017F; higher planes unfolded). `std.text.decode_char`/`push_scalar`/`matches_at` cover the byte-level work; `std.text.eq_ignore_ascii_case` exists for header names.
+- **`std.f64.to_u64()` is a wasm cast intrinsic**: it traps on NaN/out-of-range instead of saturating like Rust's `as`. Guard (`is_finite && 0.0 <= d <= max`) BEFORE casting, in the same order as the Rust filter.
+- **SDK `http_request` caps responses at 2 MiB** (`MAX_HTTP_RESPONSE`) returning `.None`; a plugin-level smaller cap (LRCLIB's 1 MiB → `LRCLIB_TOO_LARGE`) still applies below that. Above 2 MiB the error is the SDK's generic transient without a providerCode.
+- **`blood test` at workspace scope runs every member's tests** (running from `plugins/lrclib/` also ran the SDK's 27 tests).
