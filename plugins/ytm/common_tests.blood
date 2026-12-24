@@ -199,7 +199,7 @@ test "map_ytm_http_error status 0 transport failure" {
 }
 
 test "map_ytm_http_error HTTP_STATUS_TOO_LARGE -> UPSTREAM_TOO_LARGE" {
-    // HTTP_STATUS_TOO_LARGE = response body exceeded the SDK's 2 MiB cap.
+    // HTTP_STATUS_TOO_LARGE = response body exceeded the SDK's 4 MiB cap.
     // Distinct from status 0 (transport failure) — this is the R8 distinction.
     let err = map_ytm_http_error(HTTP_STATUS_TOO_LARGE, "{}", "", .None)
     assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
@@ -490,7 +490,7 @@ test "constants match the Rust reference verbatim" {
     assert ANDROID_VR_UA == "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     assert MUSIC_ORIGIN == "https://music.youtube.com"
     assert WEB_ORIGIN == "https://www.youtube.com"
-    assert MAX_HTTP_RESPONSE_BYTES == 2097152
+    assert MAX_HTTP_RESPONSE_BYTES == 4194304
 }
 
 // ---- Safe JSON traversal helpers -----------------------------------------------------------

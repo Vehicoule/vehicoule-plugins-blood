@@ -8,7 +8,7 @@ namespace vehicoule.plugins.ytm
 // catalog.rs and web_recovery.rs verbatim.
 //
 // HTTP response size cap: the SDK's `http_request_checked` (sdk/extism.blood)
-// refuses any response body over MAX_HTTP_RESPONSE_BYTES (2 MiB) by returning
+// refuses any response body over MAX_HTTP_RESPONSE_BYTES (4 MiB) by returning
 // `.Err(.TooLarge(size))`. Live `FEmusic_moods_and_genres_category` browse
 // responses can exceed 2 MiB; the production fetch wrapper maps that case to
 // `HttpRes.status == HTTP_STATUS_TOO_LARGE` (distinct from status 0 for
@@ -92,7 +92,7 @@ pub const TARGET_ARTWORK_PX: u64 = 1200
 /// The SDK/host HTTP response cap (sdk/extism.blood MAX_HTTP_RESPONSE_BYTES).
 /// Responses over this size are refused by the SDK and surface as
 /// `HttpRes.status == HTTP_STATUS_TOO_LARGE` from the production fetch wrapper.
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 2097152
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 4194304
 
 /// Sentinel `HttpRes.status` indicating the response body exceeded the SDK's
 /// `MAX_HTTP_RESPONSE_BYTES` cap. Distinct from `0` (transport failure) and
@@ -267,7 +267,7 @@ pub struct HttpReq {
 ///
 /// `status == 0` means a transport-level failure (the host returned no usable
 /// response). `status == HTTP_STATUS_TOO_LARGE` means the response body
-/// exceeded the SDK's `MAX_HTTP_RESPONSE_BYTES` (2 MiB) cap. `map_ytm_http_error`
+/// exceeded the SDK's `MAX_HTTP_RESPONSE_BYTES` (4 MiB) cap. `map_ytm_http_error`
 /// maps status 0 to `transient` / `HTTP_TRANSPORT` and `HTTP_STATUS_TOO_LARGE`
 /// to `transient` / `UPSTREAM_TOO_LARGE`.
 pub struct HttpRes {
@@ -579,7 +579,7 @@ priv fn retry_after_ms_from(headers_json: str, now_epoch_secs: Option<i64>) -> O
 /// - `410` → `unavailable` + `provider_code: "HTTP_410"`
 /// - `5xx` → `transient` + `provider_code: "HTTP_<status>"` + optional `retry_after_ms`
 /// - `0` (transport failure) → `transient` + `provider_code: "HTTP_TRANSPORT"`
-/// - `HTTP_STATUS_TOO_LARGE` (response over the 2 MiB SDK cap) → `transient`
+/// - `HTTP_STATUS_TOO_LARGE` (response over the 4 MiB SDK cap) → `transient`
 ///   + `provider_code: "UPSTREAM_TOO_LARGE"`
 /// - anything else → `transient` + `provider_code: "HTTP_<status>"`
 pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_secs: Option<i64>) -> vehicoule.sdk.contract.PluginError {
@@ -589,7 +589,7 @@ pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_s
             .with_provider_code("HTTP_TRANSPORT")
     }
     if status == HTTP_STATUS_TOO_LARGE {
-        return vehicoule.sdk.contract.PluginError.transient("YouTube Music response exceeded the 2 MiB host cap")
+        return vehicoule.sdk.contract.PluginError.transient("YouTube Music response exceeded the 4 MiB host cap")
             .with_provider_code("UPSTREAM_TOO_LARGE")
     }
     let detail = "YouTube Music returned HTTP $status"
@@ -621,7 +621,7 @@ pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_s
 ///
 /// Returns `HttpRes.status == 0` on transport failure (host returned no usable
 /// response) and `HttpRes.status == HTTP_STATUS_TOO_LARGE` when the response
-/// body exceeded the SDK's 2 MiB `MAX_HTTP_RESPONSE_BYTES` cap. Callers
+/// body exceeded the SDK's 4 MiB `MAX_HTTP_RESPONSE_BYTES` cap. Callers
 /// distinguish the two via `map_ytm_http_error` (`HTTP_TRANSPORT` vs
 /// `UPSTREAM_TOO_LARGE`).
 pub fn innertube_post_json(url: str, headers_json: str, body_json: str) -> HttpRes needs { vehicoule.sdk.extism.Host } {

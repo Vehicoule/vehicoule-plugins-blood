@@ -16,7 +16,7 @@ namespace vehicoule.plugins.ytm
 //
 // HTTP response size cap: browse responses over MAX_BROWSE_RESPONSE_BYTES
 // (1 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". Responses over
-// the SDK's 2 MiB host cap surface as `HttpRes.status == HTTP_STATUS_TOO_LARGE`
+// the SDK's 4 MiB host cap surface as `HttpRes.status == HTTP_STATUS_TOO_LARGE`
 // from the production fetch wrapper, which `innertube_browse` maps to
 // `transient` / "BROWSE_TOO_LARGE" (distinct from the generic
 // `UPSTREAM_TOO_LARGE` that `map_ytm_http_error` produces for non-catalog
@@ -520,7 +520,9 @@ priv fn classify_browse_endpoint(c: std.json.Cursor) -> Option<(str, str)> {
             kind = "album"
         } else if id.starts_with("UC") {
             kind = "artist"
-        } else if id.starts_with("VL") || id.starts_with("PL") || id.starts_with("RDCLAK") || id.starts_with("OLAK5uy_") {
+        } else if id.starts_with("VL") || id.starts_with("PL") || id.starts_with("RDCLAK")
+            || id.starts_with("RDAMPL") || id.starts_with("RDAMVM") || id.starts_with("OLAK5uy_")
+            || id.starts_with("UU") || id.starts_with("LL") || id.starts_with("FL") {
             kind = "playlist"
         } else {
             return .None
@@ -1921,18 +1923,18 @@ priv fn innertube_browse(fetch: HttpReq -> HttpRes, browse_id: Option<str>, cont
     let headers_json = build_browse_headers_json()
     let req = HttpReq { url: BROWSE_URL, method: "POST", headers_json: headers_json, body: std.bytes.of_str(body_json) }
     let res = fetch(req)
-    // The SDK's 2 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the production
+    // The SDK's 4 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the production
     // fetch wrapper; map it to BROWSE_TOO_LARGE (not the generic UPSTREAM_TOO_LARGE
     // that map_ytm_http_error would produce) so catalog browse failures are
     // debuggable distinctly from search/resolve failures.
     if res.status == HTTP_STATUS_TOO_LARGE {
-        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 2 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 4 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
     }
     if res.status < 200 || res.status >= 300 {
         return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
     }
     if res.body.len() > MAX_HTTP_RESPONSE_BYTES {
-        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 2 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 4 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
     }
     .Ok(res.body)
 }

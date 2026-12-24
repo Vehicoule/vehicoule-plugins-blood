@@ -12,9 +12,9 @@ namespace vehicoule.sdk.extism
 
 /// Maximum host-side allocation accepted from a plugin (8 MiB).
 pub const MAX_HOST_ALLOC: u64 = 8 * 1024 * 1024
-/// Maximum HTTP response body accepted from the host (2 MiB). Matches the
+/// Maximum HTTP response body accepted from the host (4 MiB). Matches the
 /// host-side cap; callers may pass a lower value to `http_request_checked`.
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
 /// Backwards-compatible alias for `MAX_HTTP_RESPONSE_BYTES`.
 pub const MAX_HTTP_RESPONSE: u64 = MAX_HTTP_RESPONSE_BYTES
 /// Maximum HTTP requests a plugin may issue per `vehicoule_invoke` call.
@@ -183,7 +183,7 @@ pub enum HttpOutcome {
 /// `meta_json` is a JSON object with at least `url` and optionally `method`,
 /// `headers`. `body` is the raw request body (may be empty).
 /// `max_response_bytes` caps the accepted response body size; the default
-/// host cap is `MAX_HTTP_RESPONSE_BYTES` (2 MiB).
+/// host cap is `MAX_HTTP_RESPONSE_BYTES` (4 MiB).
 ///
 /// Returns `.Transport` when the host returns no usable response and
 /// `.TooLarge(size)` when the response body exceeds `max_response_bytes`.

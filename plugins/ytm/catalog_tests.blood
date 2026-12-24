@@ -174,7 +174,7 @@ test "catalogHome status 0 returns transient HTTP_TRANSPORT" {
 }
 
 test "catalogHome HTTP_STATUS_TOO_LARGE returns transient BROWSE_TOO_LARGE" {
-    // R8: the SDK's 2 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the
+    // R8: the SDK's 4 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the
     // production fetch wrapper; innertube_browse maps it to BROWSE_TOO_LARGE
     // (not the generic UPSTREAM_TOO_LARGE from map_ytm_http_error).
     let result = handle_catalog_home("{}", .None, .None, { _req =>
@@ -503,4 +503,64 @@ test "catalogHome includes visitorData in request when provided" {
     // For now, we just verify the call succeeds with a visitor token.
     let result = handle_catalog_home("{}", .Some("CgtTestVisitor123"), .None, { req => cat_test_fetch_home(req) })
     assert result.is_ok()
+}
+
+// ---- Prefix parity: classify_browse_endpoint <-> parse_playlist_input -------------------
+//
+// Regression test: classify_browse_endpoint (no-pageType path) must accept the
+// same playlist prefixes as parse_playlist_input. Before the fix, RDAMPL,
+// RDAMVM, UU, LL, and FL playlists were silently dropped during catalog
+// parsing even though parse_playlist_input accepted them.
+
+test "classify_browse_endpoint accepts all parse_playlist_input playlist prefixes" {
+    // Prefixes that parse_playlist_input accepts (catalog.blood ~L2030).
+    let prefixes = ["VL", "PL", "RDCLAK", "RDAMPL", "RDAMVM", "OLAK5uy_", "UU", "LL", "FL"]
+    for prefix in prefixes {
+        let id = "${prefix}abcdefghij"
+        let body = "{\"browseId\":\"$id\"}"
+        let bytes = std.bytes.of_str(body)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let result = classify_browse_endpoint(c)
+        assert result is .Some(_)
+        let .Some((got_id, kind)) = result else { return }
+        assert got_id == id
+        assert kind == "playlist"
+    }
+}
+
+test "classify_browse_endpoint still rejects unknown prefixes without pageType" {
+    let body = "{\"browseId\":\"XYZjunk123\"}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert classify_browse_endpoint(c) is .None
+}
+
+test "classify_browse_endpoint pageType overrides prefix classification" {
+    // Even with an RDAMPL prefix, an explicit pageType wins.
+    let body = "{\"browseId\":\"RDAMPLabcdefghij\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let result = classify_browse_endpoint(c)
+    assert result is .Some(_)
+    let .Some((_, kind)) = result else { return }
+    assert kind == "album"
+}
+
+test "parse_playlist_input accepts RDAMPL RDAMVM UU LL FL prefixes" {
+    for prefix in ["RDAMPL", "RDAMVM", "UU", "LL", "FL"] {
+        let id = "${prefix}abcdefghij"
+        let input = "{\"providerId\":\"$id\"}"
+        let result = parse_playlist_input(input)
+        assert result.is_ok()
+        let .Ok((got_id, browse_id, _, _)) = result else { return }
+        assert got_id == id
+        // Non-VL prefixes get normalized to VL-prefixed browse_id.
+        assert browse_id.starts_with("VL")
+        assert browse_id == "VL$id"
+    }
+}
+
+test "MAX_HTTP_RESPONSE_BYTES is 4 MiB" {
+    assert MAX_HTTP_RESPONSE_BYTES == 4194304
+    assert vehicoule.sdk.extism.MAX_HTTP_RESPONSE_BYTES == 4194304
 }
