@@ -1,0 +1,92 @@
+{
+  "specVersion": 1,
+  "id": "ytm-resolve-login-required-refresh",
+  "pluginId": "org.vehicoule.ytm",
+  "title": "YTM resolve LOGIN_REQUIRED with cached visitorData -> exactly one refresh then one retry",
+  "description": "C1 / G2 / R2. The warmup invocation runs first on the same instance and caches visitorData VD1. The invocation under test then gets LOGIN_REQUIRED on the player call made with cached VD1: the plugin must forget VD1, refresh visitorData exactly once (exactly one sw.js_data GET yielding VD2), and retry the player exactly once with VD2, which succeeds. Ordered consume-at-most-once matching plus httpRequestCount 3 make any second refresh or extra retry a fixture violation. preferredClient pins a single VISIONOS attempt (R4 fallback specified separately). On a fresh instance (visitorData not yet cached) LOGIN_REQUIRED must not refresh; that path is out of scope for this spec.",
+  "auditRefs": ["C1", "G2", "R2", "R4"],
+  "warmup": [
+    {
+      "invocation": {
+        "contractVersion": "1.1",
+        "method": "resolve",
+        "params": {
+          "providerId": "BSTsnWoslP4",
+          "preferredClient": "VISIONOS"
+        }
+      },
+      "exchanges": [
+        {
+          "method": "GET",
+          "url": "https://www.youtube.com/sw.js_data",
+          "statusCode": 200,
+          "headers": { "content-type": "application/json; charset=utf-8" },
+          "body": ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"192.0.2.1\",null,null,null,null,null,null,null,\"Apple\",\"\",\"CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D\",\"Mozilla/5.0 (scrubbed)\"]]]]]"
+        },
+        {
+          "method": "POST",
+          "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+          "bodyContains": [
+            "\"videoId\":\"BSTsnWoslP4\"",
+            "\"clientName\":\"VISIONOS\"",
+            "CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D"
+          ],
+          "statusCode": 200,
+          "headers": { "content-type": "application/json; charset=UTF-8" },
+          "body": "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm\",\"bitrate\":148439,\"contentLength\":\"5954015\"}]},\"videoDetails\":{\"videoId\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\",\"author\":\"Queen\"}}"
+        }
+      ],
+      "expect": {
+        "ok": true,
+        "resultSubset": { "providerId": "BSTsnWoslP4" },
+        "httpRequestCount": 2
+      }
+    }
+  ],
+  "invocation": {
+    "contractVersion": "1.1",
+    "method": "resolve",
+    "params": {
+      "providerId": "BSTsnWoslP4",
+      "preferredClient": "VISIONOS"
+    }
+  },
+  "exchanges": [
+    {
+      "method": "POST",
+      "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      "bodyContains": [
+        "\"videoId\":\"BSTsnWoslP4\"",
+        "\"clientName\":\"VISIONOS\"",
+        "CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D"
+      ],
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=UTF-8" },
+      "body": "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}"
+    },
+    {
+      "method": "GET",
+      "url": "https://www.youtube.com/sw.js_data",
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"192.0.2.1\",null,null,null,null,null,null,null,\"Apple\",\"\",\"CgtGUkVTSF9WSVNJVE9SX0Qy%3D%3D\",\"Mozilla/5.0 (scrubbed)\"]]]]]"
+    },
+    {
+      "method": "POST",
+      "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      "bodyContains": [
+        "\"videoId\":\"BSTsnWoslP4\"",
+        "\"clientName\":\"VISIONOS\"",
+        "CgtGUkVTSF9WSVNJVE9SX0Qy%3D%3D"
+      ],
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=UTF-8" },
+      "body": "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm\",\"bitrate\":148439,\"contentLength\":\"5954015\"}]},\"videoDetails\":{\"videoId\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\",\"author\":\"Queen\"}}"
+    }
+  ],
+  "expect": {
+    "ok": true,
+    "resultSubset": { "providerId": "BSTsnWoslP4" },
+    "httpRequestCount": 3
+  }
+}

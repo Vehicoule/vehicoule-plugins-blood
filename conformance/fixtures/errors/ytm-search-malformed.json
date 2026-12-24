@@ -1,0 +1,36 @@
+{
+  "specVersion": 1,
+  "id": "ytm-search-malformed",
+  "pluginId": "org.vehicoule.ytm",
+  "title": "YTM malformed search body -> transient / SEARCH_MALFORMED (never empty ok)",
+  "description": "C1 / G2. A 200 search response whose payload lacks the expected music shelf shape must map to transient with providerCode SEARCH_MALFORMED. It must NEVER be reported as an empty ok result (CONTRACT.md section 4: malformed upstream payload is distinct from an empty result).",
+  "auditRefs": ["C1", "G2"],
+  "invocation": {
+    "contractVersion": "1.1",
+    "method": "search",
+    "params": {
+      "query": "Queen Bohemian Rhapsody",
+      "universe": "music",
+      "kind": "track"
+    }
+  },
+  "exchanges": [
+    {
+      "method": "POST",
+      "url": "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+      "bodyContains": ["\"query\":\"Queen Bohemian Rhapsody\""],
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=UTF-8" },
+      "body": "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[]}}}"
+    }
+  ],
+  "expect": {
+    "ok": false,
+    "error": {
+      "code": "transient",
+      "providerCode": "SEARCH_MALFORMED",
+      "absent": ["retryAfterMs"]
+    },
+    "httpRequestCount": 1
+  }
+}

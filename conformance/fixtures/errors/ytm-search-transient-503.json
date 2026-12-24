@@ -1,0 +1,36 @@
+{
+  "specVersion": 1,
+  "id": "ytm-search-transient-503",
+  "pluginId": "org.vehicoule.ytm",
+  "title": "YTM search 503 -> transient / HTTP_503",
+  "description": "C1 / G2. An InnerTube search answered 503 (5xx) must map to transient with providerCode HTTP_503 after exactly one request. No Retry-After header is present, so retryAfterMs must be absent. Upstream error text is not echoed.",
+  "auditRefs": ["C1", "G2"],
+  "invocation": {
+    "contractVersion": "1.1",
+    "method": "search",
+    "params": {
+      "query": "Queen Bohemian Rhapsody",
+      "universe": "music",
+      "kind": "track"
+    }
+  },
+  "exchanges": [
+    {
+      "method": "POST",
+      "url": "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+      "bodyContains": ["\"query\":\"Queen Bohemian Rhapsody\""],
+      "statusCode": 503,
+      "headers": { "content-type": "application/json; charset=UTF-8" },
+      "body": "{\"error\":{\"code\":503,\"message\":\"Backend Error\",\"status\":\"UNAVAILABLE\"}}"
+    }
+  ],
+  "expect": {
+    "ok": false,
+    "error": {
+      "code": "transient",
+      "providerCode": "HTTP_503",
+      "absent": ["retryAfterMs"]
+    },
+    "httpRequestCount": 1
+  }
+}

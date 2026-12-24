@@ -1,0 +1,46 @@
+{
+  "specVersion": 1,
+  "id": "ytm-resolve-unplayable",
+  "pluginId": "org.vehicoule.ytm",
+  "title": "YTM resolve player status UNPLAYABLE -> unavailable / UNPLAYABLE",
+  "description": "C1 / G2. A player response with playabilityStatus.status UNPLAYABLE must map to unavailable with providerCode UNPLAYABLE (upstream reason text is never echoed). preferredClient pins a single VISIONOS attempt so the fixture isolates status mapping; the reference's ANDROID_VR fallback on non-rate_limited errors is audit R4, a known fix specified separately. Exactly two requests: one sw.js_data visitorData fetch (fresh instance), one player call.",
+  "auditRefs": ["C1", "G2", "R4"],
+  "invocation": {
+    "contractVersion": "1.1",
+    "method": "resolve",
+    "params": {
+      "providerId": "BSTsnWoslP4",
+      "preferredClient": "VISIONOS"
+    }
+  },
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://www.youtube.com/sw.js_data",
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"192.0.2.1\",null,null,null,null,null,null,null,\"Apple\",\"\",\"CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D\",\"Mozilla/5.0 (scrubbed)\"]]]]]"
+    },
+    {
+      "method": "POST",
+      "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      "bodyContains": [
+        "\"videoId\":\"BSTsnWoslP4\"",
+        "\"clientName\":\"VISIONOS\"",
+        "CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D"
+      ],
+      "statusCode": 200,
+      "headers": { "content-type": "application/json; charset=UTF-8" },
+      "body": "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"This video is not available\"}}"
+    }
+  ],
+  "expect": {
+    "ok": false,
+    "error": {
+      "code": "unavailable",
+      "providerCode": "UNPLAYABLE",
+      "absent": ["retryAfterMs"]
+    },
+    "httpRequestCount": 2
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "specVersion": 1,
+  "id": "lrclib-album-retry-exhausted",
+  "pluginId": "org.vehicoule.lrclib",
+  "title": "LRCLIB album-retry pair exhausted: both 404 -> no_match / TrackNotFound",
+  "description": "C2 / G1. When the with-album request 404s and the single without-album retry also 404s, the plugin must surface no_match with the vetted upstream providerCode TrackNotFound after exactly two requests — no third attempt, no empty ok.",
+  "auditRefs": ["C2", "G1"],
+  "invocation": {
+    "contractVersion": "1.0",
+    "method": "lyrics",
+    "params": {
+      "title": "Time",
+      "artists": ["Hans Zimmer"],
+      "album": "Inception",
+      "durationMs": 180000
+    }
+  },
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception&duration=180",
+      "statusCode": 404,
+      "headers": { "content-type": "application/json" },
+      "body": "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    },
+    {
+      "method": "GET",
+      "url": "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=180",
+      "statusCode": 404,
+      "headers": { "content-type": "application/json" },
+      "body": "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    }
+  ],
+  "expect": {
+    "ok": false,
+    "error": {
+      "code": "no_match",
+      "providerCode": "TrackNotFound",
+      "absent": ["retryAfterMs"]
+    },
+    "httpRequestCount": 2
+  }
+}

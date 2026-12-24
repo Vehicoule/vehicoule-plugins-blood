@@ -1,0 +1,46 @@
+{
+  "specVersion": 1,
+  "id": "lrclib-album-retry-success",
+  "pluginId": "org.vehicoule.lrclib",
+  "title": "LRCLIB album-retry pair: 404 with album, then 200 without album",
+  "description": "C2 / G1. A lyrics request carrying an album that LRCLIB answers 404 must retry exactly once without album_name (duration and metadata guards kept) and return the lyrics when the retry succeeds. Pins the album-retry pair the reference runner never drove.",
+  "auditRefs": ["C2", "G1"],
+  "invocation": {
+    "contractVersion": "1.0",
+    "method": "lyrics",
+    "params": {
+      "title": "Time",
+      "artists": ["Hans Zimmer"],
+      "album": "Inception",
+      "durationMs": 180000
+    }
+  },
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception&duration=180",
+      "statusCode": 404,
+      "headers": { "content-type": "application/json" },
+      "body": "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    },
+    {
+      "method": "GET",
+      "url": "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=180",
+      "statusCode": 200,
+      "headers": { "content-type": "application/json" },
+      "body": "{\"id\":19080,\"name\":\"Time\",\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"Inception\",\"duration\":180.0,\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"Time, time, time\\nSlipping through my hands\" }"
+    }
+  ],
+  "expect": {
+    "ok": true,
+    "resultSubset": {
+      "providerId": "19080",
+      "trackName": "Time",
+      "artistName": "Hans Zimmer",
+      "albumName": "Inception",
+      "durationMs": 180000,
+      "instrumental": false
+    },
+    "httpRequestCount": 2
+  }
+}
