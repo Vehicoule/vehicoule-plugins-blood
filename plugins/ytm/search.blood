@@ -92,6 +92,11 @@ struct SearchInputParsed {
     locale: Option<str>
 }
 
+priv fn search_locale(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(field) = c.opt_field("locale")? else { return .None }
+    .Some(field.as_str()?)
+}
+
 priv fn search_parse_input(input_json: str) -> Result<SearchInputParsed, vehicoule.sdk.contract.PluginError> {
     let bytes = std.bytes.of_str(input_json)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -150,8 +155,8 @@ priv fn search_parse_input(input_json: str) -> Result<SearchInputParsed, vehicou
         limit = l
     }
 
-    // locale (optional)
-    let locale = vehicoule.sdk.contract.non_null_str(c, "locale") catch {
+    // The pinned search schema allows explicit null for locale.
+    let locale = search_locale(c) catch {
         std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
     }
 

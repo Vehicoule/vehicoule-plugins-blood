@@ -1029,3 +1029,11 @@ test "search requests browse identity on both renderer and title runs" {
     assert headers.contains("navigationEndpoint.browseEndpoint(browseId,browseEndpointContextSupportedConfigs)")
     assert headers.contains("navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs)")
 }
+
+test "search accepts the reference nullable locale but rejects non-string values" {
+    let .Ok(input) = search_parse_input("{\"query\":\"x\",\"locale\":null}") else { assert false; return }
+    assert input.locale.is_none()
+    let .Ok(localized) = search_parse_input("{\"query\":\"x\",\"locale\":\"fr\"}") else { assert false; return }
+    assert localized.locale == .Some("fr")
+    assert search_parse_input("{\"query\":\"x\",\"locale\":42}") is .Err(_)
+}
