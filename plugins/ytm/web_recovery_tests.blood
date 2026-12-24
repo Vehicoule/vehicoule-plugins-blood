@@ -1,0 +1,279 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/web_recovery.blood. Run with:
+//   blood test plugins/ytm/web_recovery_tests.blood
+//
+// Coverage:
+// - videoRenderer parsing (videoId, title.runs, ownerText/longBylineText,
+//   lengthText, thumbnail via best_thumbnail)
+// - duration extraction, thumbnail extraction
+// - oversized body -> WEB_SEARCH_TOO_LARGE
+// - malformed JSON / missing container -> WEB_SEARCH_RESULTS_MISSING
+// - HTTP 429 -> rate_limited / HTTP_429
+// - HTTP 503 -> transient / HTTP_503
+// - HTTP 0 (transport) -> transient / HTTP_TRANSPORT
+// - empty/oversized query -> unsupported_format
+// - request shape: URL, headers, body context
+// - wrec_is_video_id format validation
+
+// ---- Helpers ---------------------------------------------------------------------------
+
+/// Builds one videoRenderer JSON fragment.
+priv fn wrec_test_video_renderer(id: str, title: str, owner: str, dur: str, thumb: str) -> str {
+    let out = std.text.with_capacity(512)
+    out.push("{\"videoRenderer\":{\"videoId\":\"")
+    out.push(id)
+    out.push("\",\"title\":{\"runs\":[{\"text\":\"")
+    out.push(json_escape(title))
+    out.push("\"}]},\"ownerText\":{\"runs\":[{\"text\":\"")
+    out.push(json_escape(owner))
+    out.push("\"}]},\"lengthText\":{\"simpleText\":\"")
+    out.push(dur)
+    out.push("\"},\"thumbnail\":{\"thumbnails\":[{\"url\":\"")
+    out.push(thumb)
+    out.push("\",\"width\":226,\"height\":226}]}}}")
+    out
+}
+
+/// Wraps videoRenderer fragments in a WEB search response envelope.
+priv fn wrec_test_web_doc(rendered: str) -> str {
+    let out = std.text.with_capacity(2048)
+    out.push("{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[")
+    out.push(rendered)
+    out.push("]}}]}}}}}}")
+    out
+}
+
+/// Joins fragments with commas.
+priv fn wrec_test_join_commas(parts: Vec<str>) -> str {
+    let out = std.text.with_capacity(1024)
+    let first = true
+    for p in parts {
+        if !first { out.push(",") }
+        first = false
+        out.push(p)
+    }
+    out
+}
+
+// ---- videoRenderer parsing ---------------------------------------------------------------
+
+test "web_search_candidates parses videoRenderer entries" {
+    let parts = Vec.new<str>()
+    parts.push(wrec_test_video_renderer("dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley", "3:33", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"))
+    parts.push(wrec_test_video_renderer("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", "5:55", "https://i.ytimg.com/vi/BSTsnWoslP4/hqdefault.jpg"))
+    let body = wrec_test_web_doc(wrec_test_join_commas(parts))
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    assert result.is_ok()
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 2
+    assert cands[0].provider_id == "dQw4w9WgXcQ"
+    assert cands[0].title == "Never Gonna Give You Up"
+    assert cands[0].artists.len() == 1
+    assert cands[0].artists[0] == "Rick Astley"
+    assert cands[0].duration_ms == .Some(213_000)
+    assert cands[0].artwork_url == .Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+    assert cands[1].provider_id == "BSTsnWoslP4"
+    assert cands[1].duration_ms == .Some(355_000)
+}
+
+test "web_search_candidates extracts duration from lengthText" {
+    let parts = Vec.new<str>()
+    parts.push(wrec_test_video_renderer("aaaaaaaaaaa", "Track One", "Artist", "1:02:03", "https://x.com/a.jpg"))
+    parts.push(wrec_test_video_renderer("bbbbbbbbbbb", "Track Two", "Artist", "0:42", "https://x.com/b.jpg"))
+    parts.push(wrec_test_video_renderer("ccccccccccc", "Track Three", "Artist", "invalid", "https://x.com/c.jpg"))
+    let body = wrec_test_web_doc(wrec_test_join_commas(parts))
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 3
+    assert cands[0].duration_ms == .Some(3_723_000)
+    assert cands[1].duration_ms == .Some(42_000)
+    assert cands[2].duration_ms is .None
+}
+
+test "web_search_candidates extracts best thumbnail" {
+    let body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[{\"text\":\"Song\"}]},\"ownerText\":{\"runs\":[{\"text\":\"Artist\"}]},\"lengthText\":{\"simpleText\":\"3:33\"},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://x.com/small.jpg\",\"width\":60,\"height\":60},{\"url\":\"https://x.com/large.jpg\",\"width\":226,\"height\":226},{\"url\":\"https://x.com/wide.jpg\",\"width\":480,\"height\":360}]}}}]}}]}}}}}}"
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 1
+    assert cands[0].artwork_url == .Some("https://x.com/large.jpg")
+}
+
+test "web_search_candidates falls back to longBylineText when ownerText absent" {
+    let body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[{\"text\":\"Song\"}]},\"longBylineText\":{\"runs\":[{\"text\":\"Channel Name\"}]},\"lengthText\":{\"simpleText\":\"3:33\"}}}]}}]}}}}}}"
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 1
+    assert cands[0].artists.len() == 1
+    assert cands[0].artists[0] == "Channel Name"
+}
+
+test "web_search_candidates skips entries with invalid videoId" {
+    let parts = Vec.new<str>()
+    parts.push(wrec_test_video_renderer("short", "Bad ID", "Artist", "3:33", "https://x.com/a.jpg"))
+    parts.push(wrec_test_video_renderer("dQw4w9WgXcQ", "Good ID", "Artist", "3:33", "https://x.com/b.jpg"))
+    parts.push(wrec_test_video_renderer("INVALID!ID", "Bad Chars", "Artist", "3:33", "https://x.com/c.jpg"))
+    let body = wrec_test_web_doc(wrec_test_join_commas(parts))
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 1
+    assert cands[0].provider_id == "dQw4w9WgXcQ"
+}
+
+test "web_search_candidates skips entries with empty title" {
+    let body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[]},\"lengthText\":{\"simpleText\":\"3:33\"}}},{\"videoRenderer\":{\"videoId\":\"BSTsnWoslP4\",\"title\":{\"runs\":[{\"text\":\"Valid Title\"}]},\"lengthText\":{\"simpleText\":\"5:55\"}}}]}}]}}}}}}"
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 1
+    assert cands[0].provider_id == "BSTsnWoslP4"
+}
+
+test "web_search_candidates handles empty results gracefully" {
+    let body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[]}}]}}}}}}"
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 0
+}
+
+// ---- Error cases --------------------------------------------------------------------------
+
+test "web_search_candidates rejects empty query" {
+    let result = web_search_candidates("   ", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "web_search_candidates rejects oversized query" {
+    let long_query = std.text.repeat("a", 513)
+    let result = web_search_candidates(long_query, "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "web_search_candidates maps HTTP 429 to rate_limited" {
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 429, headers_json: "{\"retry-after\":\"30\"}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.RateLimited
+    assert e.provider_code == .Some("HTTP_429")
+    assert e.retry_after_ms == .Some(30_000)
+}
+
+test "web_search_candidates maps HTTP 503 to transient" {
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 503, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_503")
+}
+
+test "web_search_candidates maps HTTP 0 to transient transport" {
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 0, headers_json: "{}", body: Vec.new<u8>() }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_TRANSPORT")
+}
+
+test "web_search_candidates rejects oversized body" {
+    let big_body = std.text.repeat(" ", 65_537)
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(big_body) }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("WEB_SEARCH_TOO_LARGE")
+}
+
+test "web_search_candidates rejects malformed JSON" {
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{bad json") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("WEB_SEARCH_RESULTS_MISSING")
+}
+
+test "web_search_candidates rejects missing results container" {
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("WEB_SEARCH_RESULTS_MISSING")
+}
+
+test "web_search_candidates rejects partial results container" {
+    let body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{}}}"
+    let result = web_search_candidates("test", "en", "US", .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("WEB_SEARCH_RESULTS_MISSING")
+}
+
+// ---- Request shape ------------------------------------------------------------------------
+
+test "web_search_candidates builds correct request" {
+    let captured_url = std.text.with_capacity(256)
+    let captured_body = std.text.with_capacity(512)
+    let captured_headers = std.text.with_capacity(512)
+    let _ = web_search_candidates("PNL Tahia", "fr", "FR", .None, { req =>
+        captured_url.push(req.url)
+        captured_headers.push(req.headers_json)
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[]}}}}}") }
+    })
+    assert captured_url == WEB_SEARCH_URL
+    assert captured_headers.contains("\"X-Youtube-Client-Name\":\"1\"")
+    assert captured_headers.contains("\"Origin\":\"https://www.youtube.com\"")
+    assert captured_body.contains("\"clientName\":\"WEB\"")
+    assert captured_body.contains("\"query\":\"PNL Tahia\"")
+    assert captured_body.contains("\"hl\":\"fr\"")
+    assert captured_body.contains("\"gl\":\"FR\"")
+}
+
+// ---- wrec_is_video_id ----------------------------------------------------------------------
+
+test "wrec_is_video_id validates YouTube video ID format" {
+    assert wrec_is_video_id("dQw4w9WgXcQ")
+    assert wrec_is_video_id("BSTsnWoslP4")
+    assert wrec_is_video_id("-Li4-B5K4og")
+    assert wrec_is_video_id("CpXPUMEhDNU")
+    assert !wrec_is_video_id("short")
+    assert !wrec_is_video_id("waytoocharacterstobevalid")
+    assert !wrec_is_video_id("INVALID!ID")
+    assert !wrec_is_video_id("")
+    assert !wrec_is_video_id("dQw4w9WgXc ")
+}

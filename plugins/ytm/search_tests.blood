@@ -1,0 +1,810 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/search.blood. Run with: blood test plugins/ytm/search_tests.blood
+//
+// Same namespace as search.blood so the priv helpers stay testable without
+// widening the package API (mirrors the Rust inline #[cfg(test)] module).
+//
+// Coverage:
+// - search_params_for_kind (all 5 kinds + all/unknown)
+// - parse_search_response_items for each filtered kind (track, video, album,
+//   artist, playlist) and unfiltered (mixed musicShelfRenderer /
+//   itemSectionRenderer / musicCardShelfRenderer)
+// - handle_search end-to-end with injectable fetch (request shape, params
+//   token per kind, limit enforcement, null-field omission)
+// - handle_lyrics_search end-to-end (request shape, TrackCandidate parsing)
+// - C1 error fixtures: ytm-search-rate-limited (429 + Retry-After),
+//   ytm-search-transient-503, ytm-search-malformed (never empty ok)
+// - Input validation (empty query, bad kind, bad universe, bad limit,
+//   over-long query)
+// - Response size cap (SEARCH_TOO_LARGE), transport failure (status 0),
+//   invalid UTF-8 body
+// - Missing videoId / browseId handling (item skipped, not a crash)
+
+// ---- Fixture builders (JSON validated via Python json.loads) --------------------
+
+priv fn fixture_track_item(title: str, video_id: str, artist: str, album: str, duration: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\",\"navigationEndpoint\":{}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${artist}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"${album}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"${duration}\"}]}}}],\"playlistItemData\":{\"videoId\":\"${video_id}\"},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w60-h60-l90-rj\",\"width\":60,\"height\":60},{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+priv fn fixture_album_item(title: str, browse_id: str, artist: str, year: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Album\"},{\"text\":\" • \"},{\"text\":\"${artist}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"${year}\"}]}}}],\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+priv fn fixture_artist_item(name: str, browse_id: str, audience: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${name}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist\"},{\"text\":\" • \"},{\"text\":\"${audience}\"}]}}}],\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+priv fn fixture_playlist_item(title: str, browse_id: str, author: str, views: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}}}}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${author}\"},{\"text\":\" • \"},{\"text\":\"${views}\"}]}}}],\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+priv fn fixture_video_item(title: str, video_id: str, artist: str, views: str, duration: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\",\"navigationEndpoint\":{\"watchEndpoint\":{\"watchEndpointMusicSupportedConfigs\":{\"watchEndpointMusicConfig\":{\"musicVideoType\":\"MUSIC_VIDEO_TYPE_OMV\"}}}}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${artist}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"${views}\"},{\"text\":\" • \"},{\"text\":\"${duration}\"}]}}}],\"playlistItemData\":{\"videoId\":\"${video_id}\"},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/${video_id}/hqdefault.jpg\",\"width\":480,\"height\":360}]}}}}}"
+}
+
+priv fn fixture_search_body(items_json: str) -> str {
+    "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{},{\"musicShelfRenderer\":{\"contents\":[${items_json}]}}]}}}}]}}}"
+}
+
+priv fn fixture_unfiltered_body(card_items: str, section_items: str, shelf_items: str) -> str {
+    "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicCardShelfRenderer\":{\"contents\":[${card_items}]}},{\"itemSectionRenderer\":{\"contents\":[${section_items}]}},{\"musicShelfRenderer\":{\"contents\":[${shelf_items}]}}]}}}}]}}}"
+}
+
+
+/// Builds a mock HttpRes with the given status, headers, and body string.
+priv fn mock_res(status: u64, headers_json: str, body: str) -> HttpRes {
+    HttpRes {
+        status: status,
+        headers_json: headers_json.clone(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+/// A fetch that fails any call: proves a code path never touches the network.
+priv fn no_net_fetch(req: HttpReq) -> HttpRes {
+    HttpRes {
+        status: 0,
+        headers_json: "{}",
+        body: Vec.new<u8>(),
+    }
+}
+
+// ---- search_params_for_kind -------------------------------------------------------
+
+test "search_params_for_kind returns correct tokens for all kinds" {
+    assert search_params_for_kind("track") == .Some("EgWKAQIIAWoMEAMQBBAJEAoQBRAV")
+    assert search_params_for_kind("video") == .Some("EgWKAQIQAWoKEAMQBBAJEAoQBRAV")
+    assert search_params_for_kind("album") == .Some("EgWKAQIYAWoKEAMQBBAJEAoQBRAV")
+    assert search_params_for_kind("artist") == .Some("EgWKAQIgAWoKEAMQBBAJEAoQBRAV")
+    assert search_params_for_kind("playlist") == .Some("EgWKAQIoAWoKEAMQBBAJEAoQBRAV")
+    assert search_params_for_kind("all") is .None
+    assert search_params_for_kind("unknown") is .None
+    assert search_params_for_kind("") is .None
+}
+
+test "search params constants match live-verified tokens" {
+    assert ALBUM_SEARCH_PARAMS == "EgWKAQIYAWoKEAMQBBAJEAoQBRAV"
+    assert ARTIST_SEARCH_PARAMS == "EgWKAQIgAWoKEAMQBBAJEAoQBRAV"
+    assert PLAYLIST_SEARCH_PARAMS == "EgWKAQIoAWoKEAMQBBAJEAoQBRAV"
+    assert SONG_SEARCH_PARAMS == "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
+    assert VIDEO_SEARCH_PARAMS == "EgWKAQIQAWoKEAMQBBAJEAoQBRAV"
+}
+
+// ---- parse_search_response_items: filtered kinds -----------------------------------
+
+test "parse track filter: title, id, artists, album, duration, artwork" {
+    let item = fixture_track_item("Bohemian Rhapsody", "BSTsnWoslP4", "Queen", "A Night At The Opera", "5:55")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "track"
+    assert item0.id == "BSTsnWoslP4"
+    assert item0.title == "Bohemian Rhapsody"
+    assert item0.artists.len() == 1
+    assert item0.artists[0] == "Queen"
+    assert item0.album == .Some("A Night At The Opera")
+    assert item0.duration_ms == .Some(355_000)
+    assert item0.artwork_url == .Some("https://lh3.googleusercontent.com/a=w226-h226-l90-rj")
+    assert item0.browse_id is .None
+    assert item0.subtitle is .None
+}
+
+test "parse video filter: kind is video, duration parsed" {
+    let item = fixture_video_item("Bohemian Rhapsody (Official Video)", "BSTsnWoslP4", "Queen", "165M views", "5:59")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("video"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "video"
+    assert item0.id == "BSTsnWoslP4"
+    assert item0.title == "Bohemian Rhapsody (Official Video)"
+    assert item0.artists.len() == 1
+    assert item0.artists[0] == "Queen"
+    assert item0.duration_ms == .Some(359_000)
+}
+
+test "parse album filter: browse_id, artist, year, subtitle" {
+    let item = fixture_album_item("A Night At The Opera", "MPREb_ab123", "Queen", "1975")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("album"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "album"
+    assert item0.id == "MPREb_ab123"
+    assert item0.browse_id == .Some("MPREb_ab123")
+    assert item0.title == "A Night At The Opera"
+    assert item0.artists.len() == 1
+    assert item0.artists[0] == "Queen"
+    assert item0.year == .Some("1975")
+    assert item0.subtitle is .Some(_)
+}
+
+test "parse artist filter: browse_id, subtitle with audience" {
+    let item = fixture_artist_item("Queen", "UCabc123", "72.4M monthly audience")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("artist"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "artist"
+    assert item0.id == "UCabc123"
+    assert item0.browse_id == .Some("UCabc123")
+    assert item0.title == "Queen"
+    assert item0.subtitle is .Some(_)
+}
+
+test "parse playlist filter: browse_id, subtitle with author and views" {
+    let item = fixture_playlist_item("Late Night Synth", "VLPL123", "YouTube Music", "1K views")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("playlist"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "playlist"
+    assert item0.id == "VLPL123"
+    assert item0.browse_id == .Some("VLPL123")
+    assert item0.title == "Late Night Synth"
+    assert item0.subtitle is .Some(_)
+}
+
+// ---- parse_search_response_items: unfiltered (all) -----------------------------------
+
+test "parse unfiltered: mixed renderers, kind detected per item" {
+    let track = fixture_track_item("Bohemian Rhapsody", "BSTsnWoslP4", "Queen", "A Night At The Opera", "5:55")
+    let album = fixture_album_item("A Night At The Opera", "MPREb_ab123", "Queen", "1975")
+    let artist = fixture_artist_item("Queen", "UCabc123", "72.4M monthly audience")
+    let body = fixture_unfiltered_body(track, album, artist)
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 3
+    let kinds = Vec.new<str>()
+    for it in items {
+        kinds.push(it.kind.clone())
+    }
+    assert kinds.contains("track")
+    assert kinds.contains("album")
+    assert kinds.contains("artist")
+}
+
+test "parse unfiltered: itemSectionRenderer wrapping is handled" {
+    let track = fixture_track_item("Song A", "vid000000001", "Artist A", "Album A", "3:00")
+    let body = fixture_unfiltered_body("", track, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    assert items[0].kind == "track"
+    assert items[0].id == "vid000000001"
+}
+
+// ---- parse_search_response_items: limit enforcement ----------------------------------
+
+test "parse respects limit" {
+    let item1 = fixture_track_item("Song 1", "vid000000001", "A", "B", "3:00")
+    let item2 = fixture_track_item("Song 2", "vid000000002", "A", "B", "3:01")
+    let item3 = fixture_track_item("Song 3", "vid000000003", "A", "B", "3:02")
+    let body = fixture_search_body("${item1},${item2},${item3}")
+    let result = parse_search_response_items(body, .Some("track"), 2)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 2
+    assert items[0].id == "vid000000001"
+    assert items[1].id == "vid000000002"
+}
+
+test "parse with limit 1 returns only first item" {
+    let item1 = fixture_track_item("Song 1", "vid000000001", "A", "B", "3:00")
+    let item2 = fixture_track_item("Song 2", "vid000000002", "A", "B", "3:01")
+    let body = fixture_search_body("${item1},${item2}")
+    let result = parse_search_response_items(body, .Some("track"), 1)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+}
+
+// ---- parse_search_response_items: malformed / missing fields --------------------------
+
+test "parse malformed: empty tabs array -> SEARCH_MALFORMED" {
+    let body = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[]}}}"
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "parse malformed: missing contents -> SEARCH_MALFORMED" {
+    let body = "{\"foo\":\"bar\"}"
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "parse malformed: missing tabbedSearchResultsRenderer -> SEARCH_MALFORMED" {
+    let body = "{\"contents\":{}}"
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "parse malformed: missing tabRenderer -> SEARCH_MALFORMED" {
+    let body = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{}]}}}"
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "parse malformed: invalid JSON -> SEARCH_MALFORMED" {
+    let result = parse_search_response_items("not json at all", .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "parse: empty sectionListRenderer contents -> empty ok (not malformed)" {
+    let body = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[]}}}}]}}}"
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 0
+}
+
+test "parse: item missing videoId is skipped, not a crash" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"No ID Song\"}]}}}]}}"
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 0
+}
+
+test "parse: album item missing browseId is skipped, not a crash" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"No Browse ID Album\"}]}}}]}}"
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("album"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 0
+}
+
+test "parse: item missing title is skipped" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"abc\"}}}"
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 0
+}
+
+test "parse: response over size cap -> SEARCH_TOO_LARGE" {
+    let big = std.text.repeat("x", 524_289)
+    let result = parse_search_response_items(big, .Some("track"), 10)
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_TOO_LARGE")
+}
+
+// ---- handle_search: input validation --------------------------------------------------
+
+test "handle_search rejects empty query before network" {
+    let result = handle_search("{\"query\":\"\"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects whitespace-only query before network" {
+    let result = handle_search("{\"query\":\"   \"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects missing query before network" {
+    let result = handle_search("{}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects non-music universe before network" {
+    let result = handle_search("{\"query\":\"x\",\"universe\":\"video\"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects unknown kind before network" {
+    let result = handle_search("{\"query\":\"x\",\"kind\":\"book\"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects limit 0 before network" {
+    let result = handle_search("{\"query\":\"x\",\"limit\":0}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects limit 51 before network" {
+    let result = handle_search("{\"query\":\"x\",\"limit\":51}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects over-long query before network" {
+    let long_q = std.text.repeat("a", 513)
+    let input = "{\"query\":\"${long_q}\"}"
+    let result = handle_search(input, .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_search rejects explicit null query" {
+    let result = handle_search("{\"query\":null}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+// ---- handle_search: request shape ------------------------------------------------------
+
+test "handle_search sends correct request for track kind" {
+    let item = fixture_track_item("Bohemian Rhapsody", "BSTsnWoslP4", "Queen", "A Night At The Opera", "5:55")
+    let body = fixture_search_body(item)
+    let captured_url = std.text.with_capacity(256)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"kind\":\"track\",\"limit\":5}"
+    let result = handle_search(input, .None, .None, { req =>
+        captured_url.push(req.url)
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{\"content-type\":\"application/json\"}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_url == SEARCH_URL
+    assert captured_body.contains("\"query\":\"Queen Bohemian Rhapsody\"")
+    assert captured_body.contains("\"clientName\":\"WEB_REMIX\"")
+    assert captured_body.contains("\"params\":\"EgWKAQIIAWoMEAMQBBAJEAoQBRAV\"")
+    let .Ok(json) = result else { return }
+    assert json.contains("\"query\":\"Queen Bohemian Rhapsody\"")
+    assert json.contains("\"items\":[")
+    assert json.contains("\"kind\":\"track\"")
+    assert json.contains("\"id\":\"BSTsnWoslP4\"")
+}
+
+test "handle_search omits params for unfiltered (all) search" {
+    let item = fixture_track_item("Song", "vid000000001", "A", "B", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"all\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert !captured_body.contains("\"params\"")
+}
+
+test "handle_search omits params when kind is absent" {
+    let item = fixture_track_item("Song", "vid000000001", "A", "B", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert !captured_body.contains("\"params\"")
+}
+
+test "handle_search sends album params token" {
+    let item = fixture_album_item("Album", "MPREb_x", "Artist", "2020")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"album\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIYAWoKEAMQBBAJEAoQBRAV\"")
+}
+
+test "handle_search sends artist params token" {
+    let item = fixture_artist_item("Artist", "UCx", "1M monthly audience")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"artist\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIgAWoKEAMQBBAJEAoQBRAV\"")
+}
+
+test "handle_search sends playlist params token" {
+    let item = fixture_playlist_item("PL", "VLPLx", "Author", "1K views")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"playlist\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIoAWoKEAMQBBAJEAoQBRAV\"")
+}
+
+test "handle_search sends video params token" {
+    let item = fixture_video_item("Vid", "vid000000001", "A", "1M views", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"video\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIQAWoKEAMQBBAJEAoQBRAV\"")
+}
+
+test "handle_search includes visitorData when provided" {
+    let item = fixture_track_item("Song", "vid000000001", "A", "B", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\"}"
+    let result = handle_search(input, .Some("CgtToken123"), .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"visitorData\":\"CgtToken123\"")
+}
+
+test "handle_search uses locale for hl when valid" {
+    let item = fixture_track_item("Song", "vid000000001", "A", "B", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"locale\":\"fr\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"hl\":\"fr\"")
+}
+
+test "handle_search defaults hl to en for invalid locale" {
+    let item = fixture_track_item("Song", "vid000000001", "A", "B", "3:00")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"locale\":\"fr_FRsomethingverylong\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"hl\":\"en\"")
+}
+
+// ---- handle_search: C1 error fixtures ---------------------------------------------------
+
+test "C1 ytm-search-rate-limited: 429 + Retry-After 12 -> rate_limited / HTTP_429 / 12000ms" {
+    let err_body = "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}"
+    let headers = "{\"content-type\":\"application/json; charset=UTF-8\",\"retry-after\":\"12\"}"
+    let call_count: u64 = 0
+    let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        call_count += 1
+        mock_res(429, headers, err_body)
+    })
+    assert call_count == 1
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.RateLimited
+    assert e.provider_code == .Some("HTTP_429")
+    assert e.retry_after_ms == .Some(12_000)
+}
+
+test "C1 ytm-search-transient-503: 503 -> transient / HTTP_503, no retryAfterMs" {
+    let err_body = "{\"error\":{\"code\":503,\"message\":\"Backend Error\",\"status\":\"UNAVAILABLE\"}}"
+    let headers = "{\"content-type\":\"application/json; charset=UTF-8\"}"
+    let call_count: u64 = 0
+    let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        call_count += 1
+        mock_res(503, headers, err_body)
+    })
+    assert call_count == 1
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_503")
+    assert e.retry_after_ms is .None
+}
+
+test "C1 ytm-search-malformed: 200 wrong-shape -> transient / SEARCH_MALFORMED, never empty ok" {
+    let malformed_body = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[]}}}"
+    let headers = "{\"content-type\":\"application/json; charset=UTF-8\"}"
+    let call_count: u64 = 0
+    let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        call_count += 1
+        mock_res(200, headers, malformed_body)
+    })
+    assert call_count == 1
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+    assert e.retry_after_ms is .None
+}
+
+test "handle_search: transport failure (status 0) -> transient / HTTP_TRANSPORT" {
+    let input = "{\"query\":\"test\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        HttpRes { status: 0, headers_json: "{}", body: Vec.new<u8>() }
+    })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_TRANSPORT")
+}
+
+test "handle_search: invalid UTF-8 body -> transient / SEARCH_MALFORMED" {
+    let input = "{\"query\":\"test\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body = Vec.new<u8>()
+        body.push(0xFF)
+        body.push(0xFE)
+        HttpRes { status: 200, headers_json: "{}", body: body }
+    })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "handle_search: response over size cap -> transient / SEARCH_TOO_LARGE" {
+    let input = "{\"query\":\"test\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let big = std.text.repeat("x", 524_289)
+        mock_res(200, "{}", big)
+    })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_TOO_LARGE")
+}
+
+// ---- handle_search: result shape ---------------------------------------------------------
+
+test "handle_search result omits None fields (canonical JSON profile)" {
+    let item = fixture_track_item("Song", "vid000000001", "Artist", "Album", "3:00")
+    let body = fixture_search_body(item)
+    let input = "{\"query\":\"test\",\"kind\":\"track\"}"
+    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert !json.contains("\"subtitle\"")
+    assert !json.contains("\"year\"")
+    assert !json.contains("\"itemCount\"")
+    assert !json.contains("\"browseId\"")
+    assert !json.contains("null")
+    assert json.contains("\"kind\":\"track\"")
+    assert json.contains("\"id\":\"vid000000001\"")
+    assert json.contains("\"title\":\"Song\"")
+    assert json.contains("\"durationMs\":180000")
+}
+
+test "handle_search result includes album fields for album kind" {
+    let item = fixture_album_item("The Album", "MPREb_xyz", "The Artist", "1999")
+    let body = fixture_search_body(item)
+    let input = "{\"query\":\"test\",\"kind\":\"album\"}"
+    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"kind\":\"album\"")
+    assert json.contains("\"id\":\"MPREb_xyz\"")
+    assert json.contains("\"browseId\":\"MPREb_xyz\"")
+    assert json.contains("\"year\":\"1999\"")
+    assert json.contains("\"subtitle\":")
+}
+
+test "handle_search enforces limit in result" {
+    let item1 = fixture_track_item("Song 1", "vid000000001", "A", "B", "3:00")
+    let item2 = fixture_track_item("Song 2", "vid000000002", "A", "B", "3:01")
+    let item3 = fixture_track_item("Song 3", "vid000000003", "A", "B", "3:02")
+    let body = fixture_search_body("${item1},${item2},${item3}")
+    let input = "{\"query\":\"test\",\"kind\":\"track\",\"limit\":2}"
+    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("vid000000001")
+    assert json.contains("vid000000002")
+    assert !json.contains("vid000000003")
+}
+
+// ---- handle_lyrics_search ----------------------------------------------------------------
+
+test "handle_lyrics_search sends Songs params and returns TrackCandidates" {
+    let item = fixture_track_item("Bohemian Rhapsody", "BSTsnWoslP4", "Queen", "A Night At The Opera", "5:55")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"lyricQuery\":\"caught in a landslide no escape from reality\",\"limit\":5}"
+    let result = handle_lyrics_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIIAWoMEAMQBBAJEAoQBRAV\"")
+    assert captured_body.contains("\"query\":\"caught in a landslide no escape from reality\"")
+    let .Ok(json) = result else { return }
+    assert json.contains("\"query\":\"caught in a landslide no escape from reality\"")
+    assert json.contains("\"candidates\":[")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+    assert json.contains("\"title\":\"Bohemian Rhapsody\"")
+    assert json.contains("\"artists\":[\"Queen\"]")
+    assert json.contains("\"album\":\"A Night At The Opera\"")
+    assert json.contains("\"durationMs\":355000")
+    assert !json.contains("\"id\":")
+}
+
+test "handle_lyrics_search rejects empty lyricQuery before network" {
+    let result = handle_lyrics_search("{\"lyricQuery\":\"\"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_lyrics_search rejects missing lyricQuery before network" {
+    let result = handle_lyrics_search("{}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_lyrics_search rejects bad limit before network" {
+    let result = handle_lyrics_search("{\"lyricQuery\":\"x\",\"limit\":0}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "handle_lyrics_search propagates HTTP errors" {
+    let input = "{\"lyricQuery\":\"test\"}"
+    let result = handle_lyrics_search(input, .None, .None, { req =>
+        mock_res(503, "{}", "{\"error\":{\"code\":503}}")
+    })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_503")
+}
+
+test "handle_lyrics_search propagates malformed body error" {
+    let input = "{\"lyricQuery\":\"test\"}"
+    let result = handle_lyrics_search(input, .None, .None, { req =>
+        mock_res(200, "{}", "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[]}}}")
+    })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "handle_lyrics_search candidate omits None optional fields" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Unknown Song\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Some Artist\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}}],\"playlistItemData\":{\"videoId\":\"vid000000001\"}}}"
+    let body = fixture_search_body(item)
+    let input = "{\"lyricQuery\":\"test\"}"
+    let result = handle_lyrics_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"providerId\":\"vid000000001\"")
+    assert !json.contains("\"album\"")
+    assert !json.contains("\"durationMs\"")
+    assert !json.contains("\"isrc\"")
+    assert !json.contains("\"explicit\"")
+    assert !json.contains("\"artworkUrl\"")
+    assert !json.contains("null")
+}
+
+// ---- Explicit badge detection --------------------------------------------------------------
+
+test "parse track item with explicit badge sets explicit in lyricsSearch candidate" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Explicit Song\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}}],\"badges\":[{\"musicInlineBadgeRenderer\":{\"icon\":{\"iconType\":\"MUSIC_EXPLICIT_BADGE\"}}}],\"playlistItemData\":{\"videoId\":\"vid000000001\"}}}"
+    let body = fixture_search_body(item)
+    let input = "{\"lyricQuery\":\"test\"}"
+    let result = handle_lyrics_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"explicit\":true")
+}
+
+// ---- Recorded.json shape verification --------------------------------------------------------
+
+test "recorded.json Queen search shape: first item parseable" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Bohemian Rhapsody\",\"navigationEndpoint\":{}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Queen\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"A Night At The Opera\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"5:55\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"2.7B plays\"}]}}}],\"playlistItemData\":{\"videoId\":\"BSTsnWoslP4\"},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/queen-bohemian-rhapsody=w60-h60-l90-rj\",\"width\":60,\"height\":60},{\"url\":\"https://lh3.googleusercontent.com/queen-bohemian-rhapsody=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "track"
+    assert item0.id == "BSTsnWoslP4"
+    assert item0.title == "Bohemian Rhapsody"
+    assert item0.artists.len() == 1
+    assert item0.artists[0] == "Queen"
+    assert item0.album == .Some("A Night At The Opera")
+    assert item0.duration_ms == .Some(355_000)
+    assert item0.artwork_url == .Some("https://lh3.googleusercontent.com/queen-bohemian-rhapsody=w226-h226-l90-rj")
+}
+
+test "recorded.json multi-artist item: all artists extracted" {
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Bohemian Rhapsody x Walk It Talk It\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"nimphia\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" & \"},{\"text\":\"klyron\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"Bohemian Rhapsody x Walk It Talk It\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"1:54\"}]}}}],\"badges\":[{\"musicInlineBadgeRenderer\":{\"icon\":{\"iconType\":\"MUSIC_EXPLICIT_BADGE\"}}}],\"playlistItemData\":{\"videoId\":\"_Xsu44ppnFQ\"}}}"
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("track"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.artists.len() == 2
+    assert item0.artists[0] == "nimphia"
+    assert item0.artists[1] == "klyron"
+    assert item0.album == .Some("Bohemian Rhapsody x Walk It Talk It")
+    assert item0.duration_ms == .Some(114_000)
+}

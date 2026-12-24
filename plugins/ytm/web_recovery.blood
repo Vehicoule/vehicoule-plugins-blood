@@ -1,0 +1,237 @@
+namespace vehicoule.plugins.ytm
+
+// Web Innertube search recovery for the org.vehicoule.ytm Blood port (Wave 2D).
+//
+// Mirrors vehicule-plugins/plugins/ytm/src/web_recovery.rs: when the YTM
+// music search (WEB_REMIX client) yields no strong match, fall back to the
+// plain YouTube WEB client search and parse `videoRenderer` entries into
+// `TrackCandidate`s.
+//
+// Response shape (X-Goog-FieldMask: WEB_SEARCH_FIELD_MASK):
+//   contents.twoColumnSearchResultsRenderer.primaryContents
+//     .sectionListRenderer.contents[].itemSectionRenderer.contents[]
+//     .videoRenderer { videoId, title.runs[].text, ownerText|longBylineText
+//                      .runs[].text, lengthText.simpleText,
+//                      thumbnail.thumbnails[](url,width,height) }
+
+// ---- Bounds ---------------------------------------------------------------------------
+
+/// Maximum web search results parsed from one response.
+priv const WREC_MAX_WEB_RESULTS: u64 = 20
+
+// ---- Video ID validation ---------------------------------------------------------------
+
+/// YouTube video IDs: 11 chars of the URL-safe base64 alphabet.
+pub fn wrec_is_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+// ---- videoRenderer parser ----------------------------------------------------------------
+
+/// Parses one `videoRenderer` cursor into a `TrackCandidate`.
+/// Returns `.None` when the entry lacks a usable videoId or title.
+priv fn wrec_parse_video_renderer(vr: std.json.Cursor) -> Option<TrackCandidate> {
+    let .Some(video_id) = str_field(vr, "videoId") else { return .None }
+    if !wrec_is_video_id(video_id) { return .None }
+
+    let .Some(title_obj) = obj_field(vr, "title") else { return .None }
+    let title = runs_text(title_obj).trim()
+    if title.is_empty() || title.len() > MAX_TEXT_BYTES { return .None }
+
+    let artists = Vec.new<str>()
+    let owner = obj_field(vr, "ownerText")
+    match owner {
+        .Some(o) => {
+            let name = runs_text(o).trim()
+            if !name.is_empty() && name.len() <= MAX_TEXT_BYTES { artists.push(name.clone()) }
+        }
+        .None => {
+            let byline = obj_field(vr, "longBylineText")
+            match byline {
+                .Some(b) => {
+                    let name = runs_text(b).trim()
+                    if !name.is_empty() && name.len() <= MAX_TEXT_BYTES { artists.push(name.clone()) }
+                }
+                .None => {},
+            }
+        }
+    }
+
+    let duration_ms: Option<u64> = .None
+    let length = obj_field(vr, "lengthText")
+    match length {
+        .Some(lt) => {
+            let simple = str_field(lt, "simpleText")
+            match simple {
+                .Some(s) => { duration_ms = parse_duration_ms(s) }
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+
+    let artwork_url: Option<str> = .None
+    let thumb = obj_field(vr, "thumbnail")
+    match thumb {
+        .Some(t) => { artwork_url = best_thumbnail(t) }
+        .None => {},
+    }
+
+    .Some(TrackCandidate {
+        provider_id: video_id,
+        title: title.clone(),
+        artists: artists,
+        album: .None,
+        duration_ms: duration_ms,
+        isrc: .None,
+        explicit: .None,
+        artwork_url: artwork_url,
+    })
+}
+
+// ---- Item section parser (helper to avoid deep nesting) -------------------------------------
+
+/// Parses the contents of one itemSectionRenderer, pushing candidates into `out`.
+priv fn wrec_parse_item_section(isr: std.json.Cursor, mut out: Vec<TrackCandidate>) -> Result<(), vehicoule.sdk.contract.PluginError> {
+    let .Some(items_arr) = obj_field(isr, "contents") else { return .Ok(()) }
+    let item_scanning = true
+    while item_scanning && out.len() < WREC_MAX_WEB_RESULTS {
+        let next_item = items_arr.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(
+                vehicoule.sdk.contract.PluginError.transient("Web search response decode failed")
+                    .with_provider_code("WEB_SEARCH_DECODE")
+            )
+        }
+        if next_item is .Some(item) {
+            let vr = obj_field(item, "videoRenderer")
+            match vr {
+                .Some(v) => {
+                    let cand = wrec_parse_video_renderer(v)
+                    match cand {
+                        .Some(c) => { out.push(c) }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        } else {
+            item_scanning = false
+        }
+    }
+    .Ok(())
+}
+
+// ---- Web search response parser --------------------------------------------------------------
+
+/// Parses a WEB Innertube search response body into candidate tracks.
+priv fn wrec_parse_web_response(body: [u8]) -> Result<Vec<TrackCandidate>, vehicoule.sdk.contract.PluginError> {
+    if body.len() > MAX_WEB_BYTES {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response too large")
+                .with_provider_code("WEB_SEARCH_TOO_LARGE")
+        )
+    }
+
+    let root = std.json.Cursor.new(body)
+
+    let .Some(contents_c) = obj_field(root, "contents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response missing results container")
+                .with_provider_code("WEB_SEARCH_RESULTS_MISSING")
+        )
+    }
+    let .Some(tcsr_c) = obj_field(contents_c, "twoColumnSearchResultsRenderer") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response missing results container")
+                .with_provider_code("WEB_SEARCH_RESULTS_MISSING")
+        )
+    }
+    let .Some(primary_c) = obj_field(tcsr_c, "primaryContents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response missing results container")
+                .with_provider_code("WEB_SEARCH_RESULTS_MISSING")
+        )
+    }
+    let .Some(slr_c) = obj_field(primary_c, "sectionListRenderer") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response missing results container")
+                .with_provider_code("WEB_SEARCH_RESULTS_MISSING")
+        )
+    }
+    let .Some(sections_c) = obj_field(slr_c, "contents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Web search response missing results container")
+                .with_provider_code("WEB_SEARCH_RESULTS_MISSING")
+        )
+    }
+
+    let out = Vec.new<TrackCandidate>()
+    let section_scanning = true
+    while section_scanning && out.len() < WREC_MAX_WEB_RESULTS {
+        let next_section = sections_c.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(
+                vehicoule.sdk.contract.PluginError.transient("Web search response decode failed")
+                    .with_provider_code("WEB_SEARCH_DECODE")
+            )
+        }
+        if next_section is .Some(section) {
+            let item_section = obj_field(section, "itemSectionRenderer")
+            match item_section {
+                .Some(isr) => {
+                    wrec_parse_item_section(isr, mut out)?
+                }
+                .None => {},
+            }
+        } else {
+            section_scanning = false
+        }
+    }
+    .Ok(out)
+}
+
+// ---- Public entry point -----------------------------------------------------------------------
+
+/// Web Innertube search fallback: queries the plain YouTube WEB client and
+/// parses `videoRenderer` entries into `TrackCandidate`s.
+///
+/// Pure and injectable: `fetch` scripts the HTTP layer in tests; production
+/// passes a closure backed by `innertube_post_json`. HTTP failures are mapped
+/// through `map_ytm_http_error`; a malformed 200 response yields a `transient`
+/// error with a `WEB_SEARCH_*` provider code — never an empty `ok`.
+pub fn web_search_candidates(query: str, hl: str, gl: str, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<Vec<TrackCandidate>, vehicoule.sdk.contract.PluginError> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("Search query must not be empty"))
+    }
+    if trimmed.len() > MAX_QUERY_BYTES {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("query exceeds $MAX_QUERY_BYTES bytes"))
+    }
+
+    let context = web_context(hl, gl)
+    let body_json = "{\"context\":{\"client\":$context},\"query\":\"${json_escape(trimmed)}\"}"
+
+    let headers_json = "{\"Content-Type\":\"application/json\",\"Origin\":\"$WEB_ORIGIN\",\"X-Youtube-Client-Name\":\"$WEB_CLIENT_ID\",\"X-Youtube-Client-Version\":\"$WEB_VERSION\",\"X-Goog-FieldMask\":\"$WEB_SEARCH_FIELD_MASK\",\"User-Agent\":\"$SAFARI_UA\"}"
+
+    let req = HttpReq {
+        url: WEB_SEARCH_URL,
+        method: "POST",
+        headers_json: headers_json,
+        body: std.bytes.of_str(body_json),
+    }
+
+    let res = fetch(req)
+
+    if res.status < 200 || res.status >= 300 {
+        let body_str = std.text.from_utf8_slice(res.body.view_of()) catch { std.Malformed { .. } => "" }
+        return .Err(map_ytm_http_error(res.status, res.headers_json, body_str, now_epoch_secs))
+    }
+
+    wrec_parse_web_response(res.body.view_of())
+}

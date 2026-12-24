@@ -5,6 +5,12 @@ Package {
         Dep { name: "vehicoule-plugin-sdk", allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["vehicoule_invoke"]
+        symbols: [
+            "vehicoule_invoke",
+            "ytm_state_visitor_len", "ytm_state_visitor_read",
+            "ytm_state_visitor_clear", "ytm_state_visitor_write_byte",
+            "ytm_state_visitor_set_len",
+        ]
+        common: Link { c_sources: ["state.c"] }
     } }
 }

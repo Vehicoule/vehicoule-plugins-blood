@@ -1,0 +1,192 @@
+namespace vehicoule.catalog.signer
+
+// Canonical JSON profile v1 serializer (mirror of vehicoule-trust canonical_json
+// and catalog/stage.mjs writeCanonical).
+//
+// Profile rules:
+//   - UTF-8, no whitespace anywhere.
+//   - Object keys sorted by UTF-8 byte order (unsigned byte-wise comparison).
+//   - Arrays in order.
+//   - Safe integers only: ±(2^53 - 1). No floats, no nulls, no duplicate keys.
+//   - Strings escape ONLY `"` `\` and U+0000–U+001F. Everything else — including
+//     `/`, non-ASCII, and U+2028/U+2029 — is emitted as raw UTF-8 bytes.
+//     (This is the critical difference from JSON.stringify, which escapes
+//     U+2028/U+2029; the independent.json test vectors pin the raw behaviour.)
+//
+// The output is built as raw bytes (std.bytes.Bytes) because the signing
+// pipeline hashes and signs the exact byte sequence, not a str.
+
+// ---- Types -------------------------------------------------------------------
+
+/// A JSON value in the canonical profile. Null and floats are unrepresentable
+/// by construction; safe-integer range is validated at serialization time.
+pub enum Json {
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Array(Vec<Json>)
+    Object(Vec<JsonEntry>)
+}
+
+/// One key/value pair in a JSON object. Insertion order is preserved here;
+/// canonical serialization sorts by key at write time.
+pub struct JsonEntry {
+    pub key: str
+    pub value: Json
+}
+
+/// Reasons canonical serialization can fail.
+pub enum CanonicalError {
+    /// An integer outside the safe range ±(2^53 - 1).
+    UnsafeInteger(i64)
+    /// Two object entries share the same key.
+    DuplicateKey(str)
+}
+
+// ---- Constants -----------------------------------------------------------------
+
+/// Maximum absolute value for a safe integer: 2^53 - 1.
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991
+
+// ---- UTF-8 byte-order comparison ------------------------------------------------
+
+/// Compare two strings by their UTF-8 bytes (unsigned, lexicographic).
+/// This is the canonical JSON key ordering.
+pub fn compare_utf8(a: str, b: str) -> std.Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen { alen } else { blen }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if alen == blen { return .Equal }
+    if alen < blen { return .Less }
+    .Greater
+}
+
+// ---- String escaping -------------------------------------------------------------
+
+/// Append the canonical-escaped form of `s` (including surrounding quotes) to `out`.
+///
+/// Escapes: `"` → `\"`, `\` → `\\`, U+0008 → `\b`, U+000C → `\f`,
+/// U+000A → `\n`, U+000D → `\r`, U+0009 → `\t`, other U+0000–U+001F → `\u00xx`
+/// (lowercase hex). All other code points — including U+2028, U+2029, and all
+/// non-ASCII — are pushed as their raw UTF-8 bytes.
+pub fn write_canonical_string(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(0x22u8) // '"'
+    let total = s.len()
+    loop (at: u64 = 0) {
+        if at >= total { break }
+        let d = std.text.decode_char(s, at)
+        let c = d.c
+        if c == 0x22u32 {
+            out.push_byte(0x5Cu8) // backslash
+            out.push_byte(0x22u8) // '"'
+        } else if c == 0x5Cu32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x5Cu8)
+        } else if c == 0x08u32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x62u8) // 'b'
+        } else if c == 0x0Cu32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x66u8) // 'f'
+        } else if c == 0x0Au32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x6Eu8) // 'n'
+        } else if c == 0x0Du32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x72u8) // 'r'
+        } else if c == 0x09u32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x74u8) // 't'
+        } else if c < 0x20u32 {
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x75u8) // 'u'
+            out.push_byte(0x30u8) // '0'
+            out.push_byte(0x30u8) // '0'
+            let hi = ((c >> 4u32) & 0xFu32).to_u64()
+            let lo = (c & 0xFu32).to_u64()
+            out.push_byte(std.enc.hex_digit_lower(hi))
+            out.push_byte(std.enc.hex_digit_lower(lo))
+        } else {
+            // Raw UTF-8 bytes for this code point (includes U+2028, U+2029, non-ASCII).
+            for k in 0..d.len {
+                out.push_byte(s.byte(at + k))
+            }
+        }
+        continue (at + d.len)
+    }
+    out.push_byte(0x22u8) // '"'
+}
+
+// ---- Canonical serializer ---------------------------------------------------------
+
+/// Serialize a Json value to its canonical byte form.
+/// Fails on unsafe integers or duplicate object keys.
+pub fn canonical_json(value: Json) -> std.bytes.Bytes fails { CanonicalError } {
+    let out = std.bytes.Bytes.new()
+    write_canonical(value, mut out)?
+    out
+}
+
+/// Recursive writer: appends the canonical form of `value` to `out`.
+priv fn write_canonical(value: Json, mut out: std.bytes.Bytes) fails { CanonicalError } {
+    match value {
+        .Bool(b) => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        }
+        .Int(n) => {
+            if n > MAX_SAFE_INTEGER || n < -MAX_SAFE_INTEGER {
+                fail CanonicalError.UnsafeInteger(n)
+            }
+            out.push_i64(n)
+        }
+        .Str(s) => write_canonical_string(s, mut out),
+        .Array(items) => {
+            out.push_byte(0x5Bu8) // '['
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(0x2Cu8) } // ','
+                let item = items.get_view(i)
+                if item is .Some(v) {
+                    write_canonical(v, mut out)?
+                }
+            }
+            out.push_byte(0x5Du8) // ']'
+        }
+        .Object(entries) => {
+            // Sort entries by key UTF-8 bytes, then check adjacent duplicates.
+            let sorted = entries.clone()
+            sorted.sort_by({ a, b => compare_utf8(a.key, b.key) })
+            for i in 0..sorted.len() {
+                if i > 0 {
+                    let prev = sorted.get_view(i - 1)
+                    let cur = sorted.get_view(i)
+                    if prev is .Some(p) && cur is .Some(c) {
+                        if p.key == c.key {
+                            fail CanonicalError.DuplicateKey(c.key.clone())
+                        }
+                    }
+                }
+            }
+            out.push_byte(0x7Bu8) // '{'
+            for i in 0..sorted.len() {
+                if i > 0 { out.push_byte(0x2Cu8) } // ','
+                let entry = sorted.get_view(i)
+                if entry is .Some(e) {
+                    write_canonical_string(e.key, mut out)
+                    out.push_byte(0x3Au8) // ':'
+                    write_canonical(e.value, mut out)?
+                }
+            }
+            out.push_byte(0x7Du8) // '}'
+        }
+    }
+}

@@ -1,0 +1,536 @@
+namespace vehicoule.catalog.signer
+
+// Byte-exact tests against /Users/btw/Developer/vehicoule-plugins/catalog/test-vectors/independent.json
+// (computed by independent.mjs — Node canonicalizer + Node Ed25519, not the Rust code).
+// Test seeds: root [1;32], catalog [4;32].
+//
+// Coverage:
+// - Ed25519 public key derivation from seeds (byte-exact)
+// - keyId derivation (SHA-256 first 8 bytes, byte-exact)
+// - Canonical JSON serialization of the root (keys) payload (byte-exact, incl. U+2028 raw)
+// - Canonical JSON serialization of the index payload (byte-exact)
+// - Document digests (SHA-256 of prefix||canonical, byte-exact)
+// - Ed25519 signatures (byte-exact)
+// - Signature verification (valid passes)
+// - Tamper rejection (modified message, modified signature, wrong key)
+// - Canonical JSON profile edge cases (key ordering, escaping, null/float/dup/unsafe-int rejection)
+
+// ---- Test vector constants (from independent.json) ---------------------------------
+
+priv const ROOT_PUB_HEX: str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+priv const CATALOG_PUB_HEX: str = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+priv const ROOT_KEY_ID: str = "34750f98bd59fcfc"
+priv const CATALOG_KEY_ID: str = "c5b940ed3f65c391"
+priv const ROOT_DIGEST: str = "edbd9c3d42728bc7a17131a221cc3f71295e11fdcf450ae1a7b2529885c256c0"
+priv const INDEX_DIGEST: str = "2d4352faa996653f864946715bf6cd958115ee302d0317bee48815e07938598d"
+priv const ROOT_SIG_B64: str = "hQY6ZKlje7XIhQBni++7Abu7hNLQZB/fytBV5HxUgflYi7UXOSh7E7tzR/Ivlv1ErIKdV+QW2RXTw+PNZsFzDw=="
+priv const INDEX_SIG_B64: str = "9tkEVZPvMGP53oSUYeoLvMPuy7Q3QO0hP9ArqF5Mc0872PbNG+9dGu314ca+WiHPNXi0VeGV6nzwgZamoEcdDA=="
+
+// Canonical JSON of the root (keys) payload, base64-encoded from independent.json.
+priv const ROOT_CANONICAL_B64: str = "eyJleHBpcmVzIjoiMjAzMS0wMS0wMVQwMDowMDowMFoiLCJrZXlzIjpbeyJhbGciOiJlZDI1NTE5Iiwia2V5SWQiOiIzNDc1MGY5OGJkNTlmY2ZjIiwibGFiZWwiOiJDYWbDqSDwn461IOKAqCAvIFwicVwiIFxcIiwicHVibGljS2V5IjoiaW9qajNYUUo4Wlg5VXRzdFBMcGRjc3BuQ2I4ZGxCSWI4M1NJQWJRUGIxdz0iLCJyb2xlIjoicm9vdCJ9LHsiYWxnIjoiZWQyNTUxOSIsImtleUlkIjoiYzViOTQwZWQzZjY1YzM5MSIsInB1YmxpY0tleSI6InlwT3NGd1VZY0hIV2U0UEgvdzcrZ1FqbzdFVXdWMTEzSm9lVE05dmF2bnc9Iiwicm9sZSI6ImNhdGFsb2cifV0sInJlcG9zaXRvcnkiOiJ2ZWhpY291bGUtdGVzdCIsInJldm9rZWRLZXlJZHMiOltdLCJzY2hlbWFWZXJzaW9uIjoxLCJ0eXBlIjoia2V5cyIsInZlcnNpb24iOjF9"
+
+// Canonical JSON of the index payload, base64-encoded from independent.json.
+priv const INDEX_CANONICAL_B64: str = "eyJjaGFubmVsIjoidGVhbSIsImV4cGlyZXMiOiIyMDMwLTAxLTMxVDAwOjAwOjAwWiIsImdlbmVyYXRlZEF0IjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJrZXlzRGlnZXN0IjoiZWRiZDljM2Q0MjcyOGJjN2ExNzEzMWEyMjFjYzNmNzEyOTVlMTFmZGNmNDUwYWUxYTdiMjUyOTg4NWMyNTZjMCIsImtleXNWZXJzaW9uIjoxLCJwbHVnaW5zIjpbeyJhbGxvd2xpc3QiOlsiZXhhbXBsZS5vcmciLCIqLmV4YW1wbGUubmV0Il0sImNhcGFiaWxpdGllcyI6WyJseXJpY3MiXSwiY29udHJhY3RWZXJzaW9uIjoiMS4wIiwiaWQiOiJvcmcuZXhhbXBsZS5hIiwibWluSG9zdFZlcnNpb24iOiIwLjEuMCIsIm5hbWUiOiJUZXN0IMO8YmVyIFBsdWdpbiIsInJlcXVpcmVkSG9zdEltcG9ydHMiOlsiZXh0aXNtOmhvc3QvZW52L2FsbG9jIl0sInNoYTI1NiI6IjM1YmM4Yzk2NGJiYTJiNGExYTg5NDkzNWExMTkyYTc2ZGViNGQxYzc2NWQzZTgyYWQ1NTJmYWI4NWY3YWQ3NjUiLCJzaXplIjoxMjM0LCJ1bml2ZXJzZXMiOlsibXVzaWMiXSwidXJsIjoiZGlzdC9vcmcuZXhhbXBsZS5hLTEuMC4wLndhc20iLCJ2ZXJzaW9uIjoiMS4wLjAifV0sInJlcG9zaXRvcnkiOiJ2ZWhpY291bGUtdGVzdCIsInJldmlzaW9uIjoxLCJyZXZva2VkIjpbXSwic2NoZW1hVmVyc2lvbiI6MSwidHlwZSI6ImluZGV4In0="
+
+// Public keys (base64) as they appear in the keys payload.
+priv const ROOT_PUB_B64: str = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
+priv const CATALOG_PUB_B64: str = "ypOsFwUYcHHWe4PH/w7+gQjo7EUwV113JoeTM9vavnw="
+
+// ---- Helpers ---------------------------------------------------------------------
+
+/// Build a 32-byte array filled with a single byte value (test seeds [1;32], [4;32]).
+priv fn seed_from_byte(b: u8) -> [u8; 32] {
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        arr[i] = b
+    }
+    arr
+}
+
+/// Decode a hex string into a fixed 32-byte array.
+priv fn hex_to_array_32(hex: str) -> [u8; 32] {
+    let arr: [u8; 32] = [0u8; 32]
+    let vec = std.enc.hex_decode_vec(hex) catch {
+        std.Malformed { .. } => return arr
+    }
+    for i in 0..32 {
+        let b = vec.get_cloned(i)
+        if b is .Some(v) {
+            arr[i] = v
+        }
+    }
+    arr
+}
+
+/// Decode a base64 string into a fixed 64-byte array (for signatures).
+priv fn b64_to_array_64(b64: str) -> [u8; 64] {
+    let arr: [u8; 64] = [0u8; 64]
+    let bytes = std.bytes.of_str(b64)
+    let n = std.enc.base64_decode_into(bytes.view_of(), .Standard, mut arr) catch {
+        std.Malformed { .. } => return arr
+    }
+    if n != 64 { return [0u8; 64] }
+    arr
+}
+
+/// Decode a base64 string into a Vec<u8>.
+priv fn b64_to_vec(b64: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(b64)
+    std.enc.base64_decode_vec(bytes.view_of(), .Standard) catch {
+        std.Malformed { .. } => Vec.new<u8>()
+    }
+}
+
+/// The root key entry label: "Café 🎵 <U+2028> / \"q\" \\"
+/// Built with explicit scalar pushes so the U+2028 LINE SEPARATOR is unambiguous.
+priv fn root_label() -> str {
+    let s = "Caf"
+    s.push_scalar(0xE9u32)      // é (U+00E9)
+    s.push(" ")
+    s.push_scalar(0x1F3B5u32)   // 🎵 (U+1F3B5)
+    s.push(" ")
+    s.push_scalar(0x2028u32)    // U+2028 LINE SEPARATOR — must stay RAW in canonical JSON
+    s.push(" / ")
+    s.push_scalar(0x22u32)      // "
+    s.push("q")
+    s.push_scalar(0x22u32)      // "
+    s.push(" ")
+    s.push_scalar(0x5Cu32)      // backslash
+    s
+}
+
+/// Build the root (keys) payload Json matching independent.json.
+priv fn root_payload() -> Json {
+    let root_key_entries = Vec.new<JsonEntry>()
+    root_key_entries.push(JsonEntry { key: "keyId", value: .Str(ROOT_KEY_ID) })
+    root_key_entries.push(JsonEntry { key: "alg", value: .Str("ed25519") })
+    root_key_entries.push(JsonEntry { key: "publicKey", value: .Str(ROOT_PUB_B64) })
+    root_key_entries.push(JsonEntry { key: "role", value: .Str("root") })
+    root_key_entries.push(JsonEntry { key: "label", value: .Str(root_label()) })
+
+    let catalog_key_entries = Vec.new<JsonEntry>()
+    catalog_key_entries.push(JsonEntry { key: "keyId", value: .Str(CATALOG_KEY_ID) })
+    catalog_key_entries.push(JsonEntry { key: "alg", value: .Str("ed25519") })
+    catalog_key_entries.push(JsonEntry { key: "publicKey", value: .Str(CATALOG_PUB_B64) })
+    catalog_key_entries.push(JsonEntry { key: "role", value: .Str("catalog") })
+
+    let keys_arr = Vec.new<Json>()
+    keys_arr.push(.Object(root_key_entries))
+    keys_arr.push(.Object(catalog_key_entries))
+
+    let revoked = Vec.new<Json>()
+
+    let top = Vec.new<JsonEntry>()
+    top.push(JsonEntry { key: "type", value: .Str("keys") })
+    top.push(JsonEntry { key: "schemaVersion", value: .Int(1) })
+    top.push(JsonEntry { key: "repository", value: .Str("vehicoule-test") })
+    top.push(JsonEntry { key: "version", value: .Int(1) })
+    top.push(JsonEntry { key: "expires", value: .Str("2031-01-01T00:00:00Z") })
+    top.push(JsonEntry { key: "keys", value: .Array(keys_arr) })
+    top.push(JsonEntry { key: "revokedKeyIds", value: .Array(revoked) })
+    .Object(top)
+}
+
+/// Build the index payload Json matching independent.json.
+priv fn index_payload() -> Json {
+    let allowlist = Vec.new<Json>()
+    allowlist.push(.Str("example.org"))
+    allowlist.push(.Str("*.example.net"))
+
+    let capabilities = Vec.new<Json>()
+    capabilities.push(.Str("lyrics"))
+
+    let universes = Vec.new<Json>()
+    universes.push(.Str("music"))
+
+    let required_host_imports = Vec.new<Json>()
+    required_host_imports.push(.Str("extism:host/env/alloc"))
+
+    let plugin_entries = Vec.new<JsonEntry>()
+    plugin_entries.push(JsonEntry { key: "id", value: .Str("org.example.a") })
+    plugin_entries.push(JsonEntry { key: "name", value: .Str("Test über Plugin") })
+    plugin_entries.push(JsonEntry { key: "version", value: .Str("1.0.0") })
+    plugin_entries.push(JsonEntry { key: "contractVersion", value: .Str("1.0") })
+    plugin_entries.push(JsonEntry { key: "minHostVersion", value: .Str("0.1.0") })
+    plugin_entries.push(JsonEntry { key: "universes", value: .Array(universes) })
+    plugin_entries.push(JsonEntry { key: "capabilities", value: .Array(capabilities) })
+    plugin_entries.push(JsonEntry { key: "allowlist", value: .Array(allowlist) })
+    plugin_entries.push(JsonEntry { key: "requiredHostImports", value: .Array(required_host_imports) })
+    plugin_entries.push(JsonEntry { key: "sha256", value: .Str("35bc8c964bba2b4a1a894935a1192a76deb4d1c765d3e82ad552fab85f7ad765") })
+    plugin_entries.push(JsonEntry { key: "size", value: .Int(1234) })
+    plugin_entries.push(JsonEntry { key: "url", value: .Str("dist/org.example.a-1.0.0.wasm") })
+
+    let plugins = Vec.new<Json>()
+    plugins.push(.Object(plugin_entries))
+
+    let revoked = Vec.new<Json>()
+
+    let top = Vec.new<JsonEntry>()
+    top.push(JsonEntry { key: "type", value: .Str("index") })
+    top.push(JsonEntry { key: "schemaVersion", value: .Int(1) })
+    top.push(JsonEntry { key: "repository", value: .Str("vehicoule-test") })
+    top.push(JsonEntry { key: "channel", value: .Str("team") })
+    top.push(JsonEntry { key: "revision", value: .Int(1) })
+    top.push(JsonEntry { key: "generatedAt", value: .Str("2030-01-01T00:00:00Z") })
+    top.push(JsonEntry { key: "expires", value: .Str("2030-01-31T00:00:00Z") })
+    top.push(JsonEntry { key: "keysVersion", value: .Int(1) })
+    top.push(JsonEntry { key: "keysDigest", value: .Str(ROOT_DIGEST) })
+    top.push(JsonEntry { key: "plugins", value: .Array(plugins) })
+    top.push(JsonEntry { key: "revoked", value: .Array(revoked) })
+    .Object(top)
+}
+
+/// Compare a Bytes buffer against a base64-encoded expected value, byte-for-byte.
+priv fn assert_bytes_eq_b64(label: str, move got: std.bytes.Bytes, want_b64: str) {
+    let want = b64_to_vec(want_b64)
+    let got_vec = std.bytes.Bytes.into_vec(move got)
+    assert got_vec.len() == want.len()
+    for i in 0..got_vec.len() {
+        let g = got_vec.get_cloned(i)
+        let w = want.get_cloned(i)
+        if g is .Some(gv) && w is .Some(wv) {
+            assert gv == wv
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---- Tests: Ed25519 key derivation --------------------------------------------------
+
+test "ed25519 public key from root seed [1;32] matches independent.json" {
+    let seed = seed_from_byte(1u8)
+    let pub_key = public_key_from_seed(seed)
+    let expected = hex_to_array_32(ROOT_PUB_HEX)
+    for i in 0..32 {
+        assert pub_key[i] == expected[i]
+    }
+}
+
+test "ed25519 public key from catalog seed [4;32] matches independent.json" {
+    let seed = seed_from_byte(4u8)
+    let pub_key = public_key_from_seed(seed)
+    let expected = hex_to_array_32(CATALOG_PUB_HEX)
+    for i in 0..32 {
+        assert pub_key[i] == expected[i]
+    }
+}
+
+// ---- Tests: keyId derivation ----------------------------------------------------------
+
+test "keyId from root public key matches independent.json" {
+    let pub_key = hex_to_array_32(ROOT_PUB_HEX)
+    let key_id = key_id_from_public_key(pub_key)
+    assert key_id == ROOT_KEY_ID
+}
+
+test "keyId from catalog public key matches independent.json" {
+    let pub_key = hex_to_array_32(CATALOG_PUB_HEX)
+    let key_id = key_id_from_public_key(pub_key)
+    assert key_id == CATALOG_KEY_ID
+}
+
+// ---- Tests: canonical JSON byte-exact -------------------------------------------------
+
+test "canonical JSON of root (keys) payload matches independent.json byte-for-byte" {
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    assert_bytes_eq_b64("root canonical", canonical, ROOT_CANONICAL_B64)
+}
+
+test "canonical JSON of index payload matches independent.json byte-for-byte" {
+    let payload = index_payload()
+    let canonical = canonical_json(payload)?
+    assert_bytes_eq_b64("index canonical", canonical, INDEX_CANONICAL_B64)
+}
+
+test "canonical JSON: U+2028 stays raw (not escaped)" {
+    let label = root_label()
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "label", value: .Str(label) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let bytes = std.bytes.Bytes.into_vec(move canonical)
+    // Search for the raw U+2028 bytes (e2 80 a8) in the output.
+    let found_raw = false
+    for i in 0..bytes.len() {
+        if i + 2 < bytes.len() {
+            let b0 = bytes.get_cloned(i)
+            let b1 = bytes.get_cloned(i + 1)
+            let b2 = bytes.get_cloned(i + 2)
+            if b0 is .Some(0xE2u8) && b1 is .Some(0x80u8) && b2 is .Some(0xA8u8) {
+                found_raw = true
+            }
+        }
+    }
+    assert found_raw
+    // Also verify the escape sequence \u2028 (5c 75 32 30 32 38) is NOT present.
+    let has_escape = false
+    for i in 0..bytes.len() {
+        if i + 5 < bytes.len() {
+            let b0 = bytes.get_cloned(i)
+            let b1 = bytes.get_cloned(i + 1)
+            let b2 = bytes.get_cloned(i + 2)
+            let b3 = bytes.get_cloned(i + 3)
+            let b4 = bytes.get_cloned(i + 4)
+            let b5 = bytes.get_cloned(i + 5)
+            if b0 is .Some(0x5Cu8) && b1 is .Some(0x75u8) && b2 is .Some(0x32u8) &&
+               b3 is .Some(0x30u8) && b4 is .Some(0x32u8) && b5 is .Some(0x38u8) {
+                has_escape = true
+            }
+        }
+    }
+    assert !has_escape
+}
+
+// ---- Tests: document digest ------------------------------------------------------------
+
+test "root document digest matches independent.json" {
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let digest = document_digest(KEYS_DOMAIN_PREFIX, canonical.view_of())
+    assert digest == ROOT_DIGEST
+}
+
+test "index document digest matches independent.json" {
+    let payload = index_payload()
+    let canonical = canonical_json(payload)?
+    let digest = document_digest(INDEX_DOMAIN_PREFIX, canonical.view_of())
+    assert digest == INDEX_DIGEST
+}
+
+// ---- Tests: Ed25519 signatures byte-exact ----------------------------------------------
+
+test "root signature matches independent.json byte-for-byte" {
+    let seed = seed_from_byte(1u8)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    let expected = b64_to_array_64(ROOT_SIG_B64)
+    for i in 0..64 {
+        assert sig[i] == expected[i]
+    }
+}
+
+test "index signature matches independent.json byte-for-byte" {
+    let seed = seed_from_byte(4u8)
+    let payload = index_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(INDEX_DOMAIN_PREFIX, canonical.view_of(), seed)
+    let expected = b64_to_array_64(INDEX_SIG_B64)
+    for i in 0..64 {
+        assert sig[i] == expected[i]
+    }
+}
+
+// ---- Tests: signature verification -------------------------------------------------------
+
+test "verify: valid root signature passes" {
+    let seed = seed_from_byte(1u8)
+    let pub_key = public_key_from_seed(seed)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    assert verify_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), pub_key, sig)
+}
+
+test "verify: valid index signature passes" {
+    let seed = seed_from_byte(4u8)
+    let pub_key = public_key_from_seed(seed)
+    let payload = index_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(INDEX_DOMAIN_PREFIX, canonical.view_of(), seed)
+    assert verify_canonical(INDEX_DOMAIN_PREFIX, canonical.view_of(), pub_key, sig)
+}
+
+// ---- Tests: tamper rejection ---------------------------------------------------------------
+
+test "tamper rejection: modified canonical bytes fail verification" {
+    let seed = seed_from_byte(1u8)
+    let pub_key = public_key_from_seed(seed)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    // Flip the last byte of the canonical JSON.
+    let tampered = std.bytes.Bytes.new()
+    tampered.push_bytes(canonical.view_of())
+    let len = tampered.len()
+    if len > 0 {
+        let slice = tampered.slice_mut(len - 1, len)
+        let last = slice[0]
+        slice[0] = last ^ 0xFFu8
+    }
+    assert !verify_canonical(KEYS_DOMAIN_PREFIX, tampered.view_of(), pub_key, sig)
+}
+
+test "tamper rejection: modified signature fails verification" {
+    let seed = seed_from_byte(1u8)
+    let pub_key = public_key_from_seed(seed)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    // Flip one byte in the signature.
+    let bad_sig: [u8; 64] = sig
+    bad_sig[0] = sig[0] ^ 0xFFu8
+    assert !verify_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), pub_key, bad_sig)
+}
+
+test "tamper rejection: wrong public key fails verification" {
+    let root_seed = seed_from_byte(1u8)
+    let catalog_seed = seed_from_byte(4u8)
+    let catalog_pub = public_key_from_seed(catalog_seed)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), root_seed)
+    assert !verify_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), catalog_pub, sig)
+}
+
+test "tamper rejection: wrong domain prefix fails verification" {
+    let seed = seed_from_byte(1u8)
+    let pub_key = public_key_from_seed(seed)
+    let payload = root_payload()
+    let canonical = canonical_json(payload)?
+    let sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    assert !verify_canonical(INDEX_DOMAIN_PREFIX, canonical.view_of(), pub_key, sig)
+}
+
+// ---- Tests: canonical JSON profile edge cases ------------------------------------------------
+
+test "canonical JSON: UTF-8 key ordering" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "b", value: .Int(1) })
+    entries.push(JsonEntry { key: "a", value: .Int(2) })
+    entries.push(JsonEntry { key: "A", value: .Int(3) })
+    let star = std.text.from_scalar(0x2605u32)
+    entries.push(JsonEntry { key: star, value: .Int(4) })
+    let e_acute = std.text.from_scalar(0xE9u32)
+    entries.push(JsonEntry { key: e_acute, value: .Int(5) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let got = std.bytes.Bytes.into_str(move canonical)?
+    let expected = "{\"A\":3,\"a\":2,\"b\":1,\"é\":5,\"★\":4}"
+    assert got == expected
+}
+
+test "canonical JSON: string escaping" {
+    let entries = Vec.new<JsonEntry>()
+    let s = "hello "
+    s.push_scalar(0x22u32) // "
+    s.push("world")
+    s.push_scalar(0x22u32) // "
+    s.push(" ")
+    s.push_scalar(0x5Cu32) // backslash
+    s.push(" ")
+    s.push_scalar(0x0Au32) // newline
+    s.push(" ")
+    s.push_scalar(0x09u32) // tab
+    s.push(" ")
+    s.push_scalar(0xE9u32) // é
+    entries.push(JsonEntry { key: "s", value: .Str(s) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let got = std.bytes.Bytes.into_str(move canonical)?
+    let expected = "{\"s\":\"hello \\\"world\\\" \\\\ \\n \\t é\"}"
+    assert got == expected
+}
+
+test "canonical JSON: rejects duplicate keys" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "a", value: .Int(1) })
+    entries.push(JsonEntry { key: "a", value: .Int(2) })
+    let obj = Json.Object(entries)
+    let rejected = try {
+        let _ = canonical_json(obj)?
+        false
+    } catch {
+        CanonicalError.DuplicateKey { .. } => true,
+        CanonicalError.UnsafeInteger { .. } => false,
+    }
+    assert rejected
+}
+
+test "canonical JSON: rejects unsafe integers" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "n", value: .Int(9_007_199_254_740_992) }) // 2^53
+    let obj = Json.Object(entries)
+    let rejected = try {
+        let _ = canonical_json(obj)?
+        false
+    } catch {
+        CanonicalError.UnsafeInteger { .. } => true,
+        CanonicalError.DuplicateKey { .. } => false,
+    }
+    assert rejected
+}
+
+test "canonical JSON: accepts max safe integer" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "n", value: .Int(MAX_SAFE_INTEGER) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let got = std.bytes.Bytes.into_str(move canonical)?
+    assert got == "{\"n\":9007199254740991}"
+}
+
+test "canonical JSON: accepts negative safe integer" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "n", value: .Int(-MAX_SAFE_INTEGER) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let got = std.bytes.Bytes.into_str(move canonical)?
+    assert got == "{\"n\":-9007199254740991}"
+}
+
+test "canonical JSON: booleans and empty array/object" {
+    let entries = Vec.new<JsonEntry>()
+    entries.push(JsonEntry { key: "t", value: .Bool(true) })
+    entries.push(JsonEntry { key: "f", value: .Bool(false) })
+    entries.push(JsonEntry { key: "e", value: .Array(Vec.new<Json>()) })
+    entries.push(JsonEntry { key: "o", value: .Object(Vec.new<JsonEntry>()) })
+    let obj = Json.Object(entries)
+    let canonical = canonical_json(obj)?
+    let got = std.bytes.Bytes.into_str(move canonical)?
+    assert got == "{\"e\":[],\"f\":false,\"o\":{},\"t\":true}"
+}
+
+// ---- Tests: sign_document / verify_document round-trip ----------------------------------------
+
+test "sign_document produces verifiable SignedDocument" {
+    let seed = seed_from_byte(1u8)
+    let payload = root_payload()
+    let doc = sign_document(KEYS_DOMAIN_PREFIX, payload, seed)?
+    assert doc.signatures.len() == 1
+    let entry = doc.signatures.get_view(0)
+    if entry is .Some(e) {
+        assert e.key_id == ROOT_KEY_ID
+        assert e.alg == "ed25519"
+        assert e.sig_b64 == ROOT_SIG_B64
+        let ok = verify_document(doc, KEYS_DOMAIN_PREFIX, ROOT_PUB_B64, ROOT_KEY_ID) catch {
+            CanonicalError.DuplicateKey { .. } => false,
+            CanonicalError.UnsafeInteger { .. } => false,
+        }
+        assert ok
+    } else {
+        assert false
+    }
+}
+
+test "verify_document rejects tampered payload" {
+    let seed = seed_from_byte(1u8)
+    let payload = root_payload()
+    let doc = sign_document(KEYS_DOMAIN_PREFIX, payload, seed)?
+    // Build a tampered document with a different payload.
+    let tampered_entries = Vec.new<JsonEntry>()
+    tampered_entries.push(JsonEntry { key: "type", value: .Str("keys") })
+    tampered_entries.push(JsonEntry { key: "schemaVersion", value: .Int(2) }) // changed!
+    let tampered_payload = Json.Object(tampered_entries)
+    let tampered_doc = SignedDocument {
+        signed: tampered_payload,
+        signatures: doc.signatures,
+    }
+    let ok = verify_document(tampered_doc, KEYS_DOMAIN_PREFIX, ROOT_PUB_B64, ROOT_KEY_ID) catch {
+        CanonicalError.DuplicateKey { .. } => false,
+        CanonicalError.UnsafeInteger { .. } => false,
+    }
+    assert !ok
+}

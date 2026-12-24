@@ -1,0 +1,2237 @@
+namespace vehicoule.plugins.ytm
+
+// Catalog browse operations for the org.vehicoule.ytm Blood port (Wave 2C).
+//
+// Implements the four Contract 1.1+ catalog methods (catalogHome, catalogAlbum,
+// catalogArtist, catalogPlaylist) plus three live-verified Explore &
+// Moods/Genres operations (catalogExplore, catalogMoodsGenres,
+// catalogCategory). All operations are pure with an injectable fetch:
+// `fetch: HttpReq -> HttpRes`. The production wrapper (Wave 3A) passes a
+// closure that calls `innertube_post_json`.
+//
+// Parsing rules mirror the Rust reference at
+// vehicule-plugins/plugins/ytm/src/catalog.rs. Wire output structs use the
+// common.blood foundation types (CatalogItemRef, CatalogNavButton,
+// CatalogShelf) plus the CatalogTrack/EditionHints types defined here.
+//
+// HTTP response size cap: browse responses over MAX_BROWSE_RESPONSE_BYTES
+// (1 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". Responses over
+// the SDK's 2 MiB host cap surface as `HttpRes.status == 0` from the
+// production fetch wrapper, which `map_ytm_http_error` maps to `transient` /
+// "HTTP_TRANSPORT". Never a crash, never an empty ok.
+
+// ---- Wire output types ---------------------------------------------------------
+
+/// Edition hints for a catalog track (CONTRACT.md common.schema.json
+/// `editionHints`). Mirrors the Rust `EditionHints`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditionHints {
+    @std.Json(omit_empty: true)
+    pub live: Option<bool>
+    @std.Json(omit_empty: true)
+    pub remix: Option<bool>
+    @std.Json(omit_empty: true)
+    pub remaster: Option<bool>
+    @std.Json(omit_empty: true)
+    pub acoustic: Option<bool>
+    @std.Json(omit_empty: true)
+    pub instrumental: Option<bool>
+    @std.Json(omit_empty: true)
+    pub radio_edit: Option<bool>
+    @std.Json(omit_empty: true)
+    pub explicit: Option<bool>
+    @std.Json(omit_empty: true)
+    pub clean: Option<bool>
+    @std.Json(omit_empty: true)
+    pub music_video: Option<bool>
+    @std.Json(omit_empty: true)
+    pub labels: Vec<str>
+}
+
+/// A track within a catalog album / artist / playlist response
+/// (CONTRACT.md catalog.schema.json `catalogTrack`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogTrack {
+    pub provider_id: str
+    pub title: str
+    pub artists: Vec<str>
+    @std.Json(omit_empty: true)
+    pub album: Option<str>
+    @std.Json(omit_empty: true)
+    pub album_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub track_number: Option<u64>
+    @std.Json(omit_empty: true)
+    pub disc_number: Option<u64>
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64>
+    @std.Json(omit_empty: true)
+    pub isrc: Option<str>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub edition_hints: Option<EditionHints>
+}
+
+/// `catalogHome` output (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogHomeOutput {
+    pub shelves: Vec<CatalogShelf>
+    @std.Json(omit_empty: true)
+    pub continuation: Option<str>
+}
+
+/// `catalogAlbum` output (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogAlbumOutput {
+    pub provider_id: str
+    pub title: str
+    pub artists: Vec<str>
+    @std.Json(omit_empty: true)
+    pub artist_ids: Vec<str>
+    @std.Json(omit_empty: true)
+    pub year: Option<u64>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub description: Option<str>
+    pub tracks: Vec<CatalogTrack>
+}
+
+/// `catalogArtist` output (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogArtistOutput {
+    pub provider_id: str
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub description: Option<str>
+    pub top_tracks: Vec<CatalogTrack>
+    pub shelves: Vec<CatalogShelf>
+}
+
+/// `catalogPlaylist` output (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogPlaylistOutput {
+    pub provider_id: str
+    pub title: str
+    @std.Json(omit_empty: true)
+    pub author: Option<str>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub description: Option<str>
+    @std.Json(omit_empty: true)
+    pub track_count: Option<u64>
+    pub tracks: Vec<CatalogTrack>
+    @std.Json(omit_empty: true)
+    pub continuation: Option<str>
+}
+
+/// `catalogExplore` output. Live-verified `FEmusic_explore` shape.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogExploreOutput {
+    pub shelves: Vec<CatalogShelf>
+}
+
+/// `catalogMoodsGenres` output. Live-verified `FEmusic_moods_and_genres` shape.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogMoodsGenresOutput {
+    pub shelves: Vec<CatalogShelf>
+}
+
+/// `catalogCategory` output. Live-verified
+/// `FEmusic_moods_and_genres_category` + `params` shape.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogCategoryOutput {
+    pub title: str
+    pub shelves: Vec<CatalogShelf>
+}
+
+// ---- Input validation (mirrors the Rust reference) ------------------------------
+
+priv fn is_id_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn is_safe_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '=' || b == '%' || b == '.' || b == '+' || b == '/' || b == '~'
+}
+
+priv fn cat_is_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        if !is_id_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_id_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_id_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_safe_token_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_safe_token_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_ascii_alphabetic(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn all_ascii_uppercase(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 'A' || b > 'Z' { return false }
+    }
+    true
+}
+
+priv fn all_ascii_alphanumeric_or_dash(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn validate_optional_locale(locale: Option<str>) -> Result<(), vehicoule.sdk.contract.PluginError> {
+    if locale is .Some(loc) {
+        vehicoule.sdk.contract.check_len("locale", loc, MAX_LOCALE_BYTES)?
+    }
+    .Ok(())
+}
+
+priv fn validate_continuation(continuation: Option<str>) -> Result<Option<str>, vehicoule.sdk.contract.PluginError> {
+    let .Some(raw) = continuation else { return .Ok(.None) }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("continuation token must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("continuation", trimmed, MAX_CONTINUATION_BYTES)?
+    if !all_safe_token_chars(trimmed) {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("continuation token contains invalid characters"))
+    }
+    .Ok(.Some(trimmed))
+}
+
+/// Resolves a `locale` string like `"en-US"` or `"fr"` into `(hl, gl)`.
+priv fn resolve_hl_gl(locale: Option<str>) -> (str, str) {
+    let .Some(raw) = locale else { return ("en", "US") }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 16 { return ("en", "US") }
+    let sep_idx: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' || b == '_' { sep_idx = .Some(i); break }
+    }
+    if sep_idx is .Some(idx) {
+        let lang = std.text.with_capacity(idx)
+        for i in 0..idx {
+            lang.push(std.text.from_scalar(trimmed.byte(i).to_u32()))
+        }
+        let region_start = idx + 1
+        let region_len = trimmed.len() - region_start
+        let gl_region = std.text.with_capacity(region_len)
+        for i in 0..region_len {
+            gl_region.push(std.text.from_scalar(trimmed.byte(region_start + i).to_u32()))
+        }
+        let hl = if !lang.is_empty() && lang.len() <= 8 && all_ascii_alphabetic(lang) { lang } else { "en" }
+        let gl = if gl_region.len() == 2 && all_ascii_uppercase(gl_region) { gl_region } else { "US" }
+        return (hl, gl)
+    }
+    if all_ascii_alphanumeric_or_dash(trimmed) { return (trimmed.clone(), "US") }
+    ("en", "US")
+}
+
+// ---- Artwork URL normalization (mirrors the Rust `normalize_artwork_url`) --------
+
+/// Normalizes Google CDN artwork URLs up to 1200x1200 while preserving
+/// portrait smart-crop and avatar flags. Other valid HTTPS URLs are returned
+/// intact. Mirrors the Rust `normalize_artwork_url`.
+priv fn normalize_artwork_url(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") || trimmed.len() > MAX_URL_BYTES { return .None }
+    let owned = trimmed.clone()
+    let prefixes = [
+        "https://lh3.googleusercontent.com/",
+        "https://yt3.googleusercontent.com/",
+        "https://yt3.ggpht.com/",
+    ]
+    for pi in 0..prefixes.len() {
+        let prefix = prefixes[pi]
+        if !owned.starts_with(prefix) { continue }
+        let rest_start = prefix.len()
+        let rest_len = owned.len() - rest_start
+        let eq_idx: Option<u64> = .None
+        for i in 0..rest_len {
+            if owned.byte(rest_start + i) == '=' { eq_idx = .Some(i) }
+        }
+        let .Some(ei) = eq_idx else { break }
+        let base_len = ei
+        let params_start = rest_start + ei + 1
+        let params_len = owned.len() - params_start
+        if base_len == 0 { break }
+        let params_ok = true
+        for i in 0..params_len {
+            let b = owned.byte(params_start + i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            if !ok { params_ok = false; break }
+        }
+        if !params_ok { break }
+        if params_len > 0 && owned.byte(params_start) == 'w' {
+            let max_dim: u64 = 0
+            let smart_crop = false
+            let token_start: u64 = 0
+            let ti: u64 = 0
+            while ti <= params_len {
+                if ti == params_len || owned.byte(params_start + ti) == '-' {
+                    let token_len = ti - token_start
+                    if token_len > 0 {
+                        let first = owned.byte(params_start + token_start)
+                        if token_len == 1 && first == 'p' {
+                            smart_crop = true
+                        } else if first == 'w' || first == 'h' {
+                            let num: u64 = 0
+                            let valid = true
+                            for di in 1..token_len {
+                                let db = owned.byte(params_start + token_start + di)
+                                if db < '0' || db > '9' { valid = false; break }
+                                num = num * 10 + (db - '0').to_u64()
+                            }
+                            if valid && num > max_dim { max_dim = num }
+                        }
+                    }
+                    token_start = ti + 1
+                }
+                ti += 1
+            }
+            if max_dim >= TARGET_ARTWORK_PX { return .Some(owned) }
+            let out = std.text.with_capacity(owned.len() + 32)
+            out.push(prefix)
+            for i in 0..base_len {
+                out.push(std.text.from_scalar(owned.byte(rest_start + i).to_u32()))
+            }
+            out.push("=w")
+            std.text.push_u64(mut out, TARGET_ARTWORK_PX)
+            out.push("-h")
+            std.text.push_u64(mut out, TARGET_ARTWORK_PX)
+            if smart_crop { out.push("-p") }
+            out.push("-l90-rj")
+            return .Some(out)
+        }
+        if params_len > 1 && owned.byte(params_start) == 's' {
+            let digits_end: u64 = 0
+            for i in 1..params_len {
+                let b = owned.byte(params_start + i)
+                if b >= '0' && b <= '9' { digits_end = i } else { break }
+            }
+            if digits_end > 0 {
+                let num: u64 = 0
+                for di in 1..=digits_end {
+                    let db = owned.byte(params_start + di)
+                    num = num * 10 + (db - '0').to_u64()
+                }
+                if num >= TARGET_ARTWORK_PX { return .Some(owned) }
+                let out = std.text.with_capacity(owned.len() + 16)
+                out.push(prefix)
+                for i in 0..base_len {
+                    out.push(std.text.from_scalar(owned.byte(rest_start + i).to_u32()))
+                }
+                out.push("=s")
+                std.text.push_u64(mut out, TARGET_ARTWORK_PX)
+                for i in (digits_end + 1)..params_len {
+                    out.push(std.text.from_scalar(owned.byte(params_start + i).to_u32()))
+                }
+                return .Some(out)
+            }
+        }
+        break
+    }
+    .Some(owned)
+}
+
+// ---- Edition hints (mirrors the Rust `extract_edition_hints`) -------------------
+
+priv fn is_ascii_alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn cat_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack_lower)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > h.len() { return false }
+    for i in 0..=(h.len() - n.len()) {
+        let match_here = true
+        for j in 0..n.len() {
+            if h[i + j] != n[j] { match_here = false; break }
+        }
+        if !match_here { continue }
+        let before_ok = i == 0 || !is_ascii_alphanumeric(h[i - 1])
+        let after_idx = i + n.len()
+        let after_ok = after_idx >= h.len() || !is_ascii_alphanumeric(h[after_idx])
+        if before_ok && after_ok { return true }
+    }
+    false
+}
+
+priv fn cat_has_live_cue(text: str) -> bool {
+    let lower = ascii_lower(text)
+    cat_contains_ascii_word(lower, "live")
+        || lower.contains("en vivo")
+        || lower.contains("ao vivo")
+        || lower.contains("en directo")
+        || lower.contains("en direct")
+        || lower.contains("dal vivo")
+        || cat_contains_ascii_word(lower, "unplugged")
+}
+
+priv fn extract_edition_hints(title: str, explicit_badge: bool, is_video: bool, source_label: Option<str>) -> EditionHints {
+    let hints = EditionHints {
+        live: .None, remix: .None, remaster: .None, acoustic: .None,
+        instrumental: .None, radio_edit: .None, explicit: .None, clean: .None,
+        music_video: .None, labels: Vec.new<str>(),
+    }
+    if explicit_badge { hints.explicit = .Some(true) }
+    if is_video { hints.music_video = .Some(true) }
+    let lower = ascii_lower(title)
+    if cat_has_live_cue(title) { hints.live = .Some(true) }
+    if cat_contains_ascii_word(lower, "remix") || cat_contains_ascii_word(lower, "rmx") { hints.remix = .Some(true) }
+    if lower.contains("remaster") { hints.remaster = .Some(true) }
+    if cat_contains_ascii_word(lower, "acoustic") || cat_contains_ascii_word(lower, "unplugged") { hints.acoustic = .Some(true) }
+    if cat_contains_ascii_word(lower, "instrumental") || cat_contains_ascii_word(lower, "karaoke") { hints.instrumental = .Some(true) }
+    if lower.contains("radio edit") || lower.contains("single edit") { hints.radio_edit = .Some(true) }
+    if cat_contains_ascii_word(lower, "clean") || cat_contains_ascii_word(lower, "censored") { hints.clean = .Some(true) }
+    if cat_contains_ascii_word(lower, "explicit") { hints.explicit = .Some(true) }
+    if source_label is .Some(label) { hints.labels.push(label.clone()) }
+    let pairs = [("(", ")"), ("[", "]")]
+    for pi in 0..pairs.len() {
+        let (open, close) = pairs[pi]
+        let search_from: u64 = 0
+        let scanning = true
+        while scanning {
+            let start = title.find_from(open, search_from) catch { NotFound { .. } => break }
+            let label_start = start + 1
+            let end = title.find_from(close, label_start) catch { NotFound { .. } => break }
+            let label = title[label_start..end].trim()
+            if !label.is_empty() && label.len() <= 80 {
+                let exists = false
+                for li in 0..hints.labels.len() {
+                    if hints.labels[li] == label { exists = true; break }
+                }
+                if !exists { hints.labels.push(label.clone()) }
+            }
+            search_from = end + 1
+        }
+    }
+    hints
+}
+
+priv fn has_edition_hints(hints: EditionHints) -> bool {
+    hints.live is .Some(_) || hints.remix is .Some(_) || hints.remaster is .Some(_)
+        || hints.acoustic is .Some(_) || hints.instrumental is .Some(_)
+        || hints.radio_edit is .Some(_) || hints.explicit is .Some(_)
+        || hints.clean is .Some(_) || hints.music_video is .Some(_)
+        || !hints.labels.is_empty()
+}
+
+// ---- Bounded text helpers --------------------------------------------------------
+
+priv fn truncate_utf8_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    s[0..end].trim().clone()
+}
+
+priv fn finish_join(out: str) -> Option<str> {
+    let trimmed = out.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+/// Joins `.runs[].text` of a TextRuns-shaped cursor, capped at `max_bytes`.
+priv fn join_runs_bounded(c: std.json.Cursor, max_bytes: u64) -> Option<str> {
+    let .Some(runs) = obj_field(c, "runs") else { return .None }
+    let out = std.text.with_capacity(64)
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => return finish_join(out) }
+        if next is .Some(elem) {
+            let text = str_field(elem, "text")
+            if text is .Some(t) {
+                if out.len() + t.len() <= max_bytes {
+                    out.push(t)
+                } else {
+                    let rem = max_bytes - out.len()
+                    if rem > 0 { out.push(truncate_utf8_str(t, rem)) }
+                    return finish_join(out)
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+    finish_join(out)
+}
+
+priv fn join_description_runs(c: std.json.Cursor) -> Option<str> {
+    join_runs_bounded(c, MAX_DESC_BYTES)
+}
+
+priv fn extract_description(c: std.json.Cursor) -> Option<str> {
+    let .Some(shelf) = obj_field(c, "musicDescriptionShelfRenderer") else {
+        return join_description_runs(c)
+    }
+    let .Some(desc) = obj_field(shelf, "description") else {
+        return join_description_runs(c)
+    }
+    let result = join_description_runs(desc)
+    if result is .Some(_) { return result }
+    join_description_runs(c)
+}
+
+// ---- Artwork extraction -----------------------------------------------------------
+
+priv fn extract_catalog_artwork(c: std.json.Cursor) -> Option<str> {
+    let .Some(mtr) = obj_field(c, "musicThumbnailRenderer") else {
+        let .Some(cstr) = obj_field(c, "croppedSquareThumbnailRenderer") else {
+            let url = best_thumbnail(c)
+            if url is .Some(u) { return normalize_artwork_url(u) }
+            return .None
+        }
+        let .Some(thumb) = obj_field(cstr, "thumbnail") else { return .None }
+        let url = best_thumbnail(thumb)
+        if url is .Some(u) { return normalize_artwork_url(u) }
+        return .None
+    }
+    let .Some(thumb) = obj_field(mtr, "thumbnail") else { return .None }
+    let url = best_thumbnail(thumb)
+    if url is .Some(u) { return normalize_artwork_url(u) }
+    .None
+}
+
+// ---- Badge helpers -----------------------------------------------------------------
+
+priv fn has_explicit_badge(c: std.json.Cursor) -> bool {
+    let idx: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = arr_at(c, idx)
+        if next is .Some(_) { idx += 1 }
+        if next is .Some(elem) {
+            let .Some(renderer) = obj_field(elem, "musicInlineBadgeRenderer") else { continue }
+            let .Some(icon) = obj_field(renderer, "icon") else { continue }
+            let icon_type = str_field(icon, "iconType")
+            if icon_type is .Some(t) && t == "MUSIC_EXPLICIT_BADGE" { return true }
+        } else {
+            scanning = false
+        }
+    }
+    false
+}
+
+// ---- Continuation token extraction --------------------------------------------------
+
+priv fn extract_continuation_token(c: std.json.Cursor) -> Option<str> {
+    let idx: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = arr_at(c, idx)
+        if next is .Some(_) { idx += 1 }
+        if next is .Some(elem) {
+            let .Some(ncd) = obj_field(elem, "nextContinuationData") else { continue }
+            let token = str_field(ncd, "continuation")
+            if token is .Some(t) {
+                let trimmed = t.trim()
+                if !trimmed.is_empty() && trimmed.len() <= MAX_CONTINUATION_BYTES {
+                    return .Some(trimmed)
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+    .None
+}
+
+priv fn extract_continuation_item_token(c: std.json.Cursor) -> Option<str> {
+    let .Some(ep) = obj_field(c, "continuationEndpoint") else { return .None }
+    let .Some(cc) = obj_field(ep, "continuationCommand") else { return .None }
+    let token = str_field(cc, "token")
+    if token is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() && trimmed.len() <= MAX_CONTINUATION_BYTES {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+// ---- Endpoint classification ---------------------------------------------------------
+
+priv fn browse_page_type(c: std.json.Cursor) -> Option<str> {
+    let .Some(configs) = obj_field(c, "browseEndpointContextSupportedConfigs") else { return .None }
+    let .Some(music_config) = obj_field(configs, "browseEndpointContextMusicConfig") else { return .None }
+    str_field(music_config, "pageType")
+}
+
+priv fn classify_browse_endpoint(c: std.json.Cursor) -> Option<(str, str)> {
+    let .Some(id) = str_field(c, "browseId") else { return .None }
+    let id = id.trim()
+    if id.is_empty() || id.len() > MAX_ID_BYTES || !all_id_chars(id) { return .None }
+    let page_type = browse_page_type(c)
+    let kind: str = ""
+    if page_type is .Some(pt) {
+        if pt == "MUSIC_PAGE_TYPE_ALBUM" {
+            kind = "album"
+        } else if pt == "MUSIC_PAGE_TYPE_ARTIST" || pt == "MUSIC_PAGE_TYPE_USER_CHANNEL" {
+            kind = "artist"
+        } else if pt == "MUSIC_PAGE_TYPE_PLAYLIST" {
+            kind = "playlist"
+        } else {
+            return .None
+        }
+    } else {
+        if id.starts_with("MPRE") {
+            kind = "album"
+        } else if id.starts_with("UC") {
+            kind = "artist"
+        } else if id.starts_with("VL") || id.starts_with("PL") || id.starts_with("RDCLAK") || id.starts_with("OLAK5uy_") {
+            kind = "playlist"
+        } else {
+            return .None
+        }
+    }
+    .Some((id, kind))
+}
+
+priv fn classify_nav_endpoint(c: std.json.Cursor) -> Option<(str, str)> {
+    let .Some(watch) = obj_field(c, "watchEndpoint") else {
+        let .Some(browse) = obj_field(c, "browseEndpoint") else {
+            let .Some(wp) = obj_field(c, "watchPlaylistEndpoint") else { return .None }
+            let .Some(pid) = str_field(wp, "playlistId") else { return .None }
+            let pid = pid.trim()
+            if !pid.is_empty() && pid.len() <= MAX_ID_BYTES && all_id_chars(pid) {
+                return .Some((pid, "playlist"))
+            }
+            return .None
+        }
+        return classify_browse_endpoint(browse)
+    }
+    let .Some(vid) = str_field(watch, "videoId") else {
+        let .Some(pid) = str_field(watch, "playlistId") else { return .None }
+        let pid = pid.trim()
+        if !pid.is_empty() && pid.len() <= MAX_ID_BYTES && all_id_chars(pid) {
+            return .Some((pid, "playlist"))
+        }
+        return .None
+    }
+    let vid = vid.trim()
+    if cat_is_video_id(vid) { return .Some((vid, "track")) }
+    let .Some(pid) = str_field(watch, "playlistId") else { return .None }
+    let pid = pid.trim()
+    if !pid.is_empty() && pid.len() <= MAX_ID_BYTES && all_id_chars(pid) {
+        return .Some((pid, "playlist"))
+    }
+    .None
+}
+
+// ---- Item parsing --------------------------------------------------------------------
+
+priv fn vec_contains(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == s { return true }
+    }
+    false
+}
+
+priv fn is_separator_or_label(text: str) -> bool {
+    text == "•" || text == "&" || text == "," || text == "and" || text == "Song"
+        || text == "Video" || text == "Album" || text == "Single" || text == "EP" || text == "Playlist"
+}
+
+priv fn looks_like_stats(text: str) -> bool {
+    let lower = ascii_lower(text)
+    lower.contains("plays") || lower.contains("views") || lower.contains("monthly")
+        || lower.contains("listeners") || lower.contains("subscribers")
+}
+
+priv fn parse_year(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() != 4 { return .None }
+    for i in 0..4 {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let y = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if y >= 1900 && y <= 2100 { return .Some(y) }
+    .None
+}
+
+/// Parses a `musicTwoRowItemRenderer` cursor into a `CatalogItemRef`.
+priv fn parse_two_row_item(c: std.json.Cursor) -> Option<CatalogItemRef> {
+    let classified: Option<(str, str)> = .None
+    let .Some(nav) = obj_field(c, "navigationEndpoint") else {
+        let .Some(title) = obj_field(c, "title") else { return .None }
+        let .Some(runs) = obj_field(title, "runs") else { return .None }
+        let .Some(first_run) = arr_at(runs, 0) else { return .None }
+        let .Some(title_nav) = obj_field(first_run, "navigationEndpoint") else { return .None }
+        classified = classify_nav_endpoint(title_nav)
+        let .Some((pid, kind)) = classified else { return .None }
+        return finish_two_row_item(c, pid, kind)
+    }
+    classified = classify_nav_endpoint(nav)
+    if classified is .None {
+        let .Some(title) = obj_field(c, "title") else { return .None }
+        let .Some(runs) = obj_field(title, "runs") else { return .None }
+        let .Some(first_run) = arr_at(runs, 0) else { return .None }
+        let .Some(title_nav) = obj_field(first_run, "navigationEndpoint") else { return .None }
+        classified = classify_nav_endpoint(title_nav)
+    }
+    let .Some((pid, kind)) = classified else { return .None }
+    finish_two_row_item(c, pid, kind)
+}
+
+priv fn finish_two_row_item(c: std.json.Cursor, pid: str, kind: str) -> Option<CatalogItemRef> {
+    let .Some(title) = obj_field(c, "title") else { return .None }
+    let .Some(title_str) = join_runs_bounded(title, MAX_TEXT_BYTES) else { return .None }
+    let subtitle: Option<str> = .None
+    let .Some(sub) = obj_field(c, "subtitle") else {
+        return .Some(make_item_ref(c, pid, kind, title_str, subtitle, "thumbnailRenderer"))
+    }
+    subtitle = join_runs_bounded(sub, MAX_TEXT_BYTES)
+    .Some(make_item_ref(c, pid, kind, title_str, subtitle, "thumbnailRenderer"))
+}
+
+priv fn make_item_ref(c: std.json.Cursor, pid: str, kind: str, title: str, subtitle: Option<str>, thumb_field: str) -> CatalogItemRef {
+    let subtitle_owned: Option<str> = .None
+    if subtitle is .Some(s) { subtitle_owned = .Some(s.clone()) }
+    let artwork_url: Option<str> = .None
+    let .Some(thumb) = obj_field(c, thumb_field) else {
+        return CatalogItemRef { kind: kind.clone(), id: pid.clone(), title: title.clone(), subtitle: subtitle_owned, artwork_url: .None, browse_id: .None, params: .None }
+    }
+    artwork_url = extract_catalog_artwork(thumb)
+    CatalogItemRef { kind: kind.clone(), id: pid.clone(), title: title.clone(), subtitle: subtitle_owned, artwork_url: artwork_url, browse_id: .None, params: .None }
+}
+
+/// Extracts `(video_id, music_video_type)` from a list item renderer cursor.
+priv fn extract_list_item_video_id_and_type(c: std.json.Cursor) -> (Option<str>, Option<str>) {
+    let video_id: Option<str> = .None
+    let music_video_type: Option<str> = .None
+    let .Some(pid_data) = obj_field(c, "playlistItemData") else { return extract_video_from_columns(c) }
+    let .Some(vid) = str_field(pid_data, "videoId") else { return extract_video_from_columns(c) }
+    let vid = vid.trim()
+    if cat_is_video_id(vid) { video_id = .Some(vid) }
+    let (_, mvt) = extract_video_from_columns(c)
+    music_video_type = mvt
+    (video_id, music_video_type)
+}
+
+priv fn extract_video_from_columns(c: std.json.Cursor) -> (Option<str>, Option<str>) {
+    let video_id: Option<str> = .None
+    let music_video_type: Option<str> = .None
+    let .Some(flex_columns) = obj_field(c, "flexColumns") else { return (video_id, music_video_type) }
+    let .Some(first_col) = arr_at(flex_columns, 0) else { return (video_id, music_video_type) }
+    let .Some(col_renderer) = obj_field(first_col, "musicResponsiveListItemFlexColumnRenderer") else { return (video_id, music_video_type) }
+    let .Some(text) = obj_field(col_renderer, "text") else { return (video_id, music_video_type) }
+    let .Some(runs) = obj_field(text, "runs") else { return (video_id, music_video_type) }
+    let .Some(first_run) = arr_at(runs, 0) else { return (video_id, music_video_type) }
+    let .Some(nav) = obj_field(first_run, "navigationEndpoint") else { return (video_id, music_video_type) }
+    let .Some(watch) = obj_field(nav, "watchEndpoint") else { return (video_id, music_video_type) }
+    let .Some(vid) = str_field(watch, "videoId") else { return (video_id, music_video_type) }
+    let vid = vid.trim()
+    if cat_is_video_id(vid) { video_id = .Some(vid) }
+    let .Some(configs) = obj_field(watch, "watchEndpointMusicSupportedConfigs") else { return (video_id, music_video_type) }
+    let .Some(music_config) = obj_field(configs, "watchEndpointMusicConfig") else { return (video_id, music_video_type) }
+    music_video_type = str_field(music_config, "musicVideoType")
+    (video_id, music_video_type)
+}
+
+/// Parses a `musicResponsiveListItemRenderer` cursor into a `CatalogItemRef`.
+priv fn parse_list_item_ref(c: std.json.Cursor) -> Option<CatalogItemRef> {
+    let (video_id, _) = extract_list_item_video_id_and_type(c)
+    let pid: str = ""
+    let kind: str = ""
+    if video_id is .Some(vid) {
+        pid = vid
+        kind = "track"
+    } else {
+        let classified: Option<(str, str)> = .None
+        let .Some(nav) = obj_field(c, "navigationEndpoint") else {
+            let .Some(fc) = obj_field(c, "flexColumns") else { return .None }
+            let .Some(fc0) = arr_at(fc, 0) else { return .None }
+            let .Some(cr) = obj_field(fc0, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+            let .Some(txt) = obj_field(cr, "text") else { return .None }
+            let .Some(runs) = obj_field(txt, "runs") else { return .None }
+            let .Some(fr) = arr_at(runs, 0) else { return .None }
+            let .Some(tn) = obj_field(fr, "navigationEndpoint") else { return .None }
+            classified = classify_nav_endpoint(tn)
+            let .Some((p, k)) = classified else { return .None }
+            pid = p; kind = k
+            return finish_list_item_ref(c, pid, kind)
+        }
+        classified = classify_nav_endpoint(nav)
+        if classified is .None {
+            let .Some(fc) = obj_field(c, "flexColumns") else { return .None }
+            let .Some(fc0) = arr_at(fc, 0) else { return .None }
+            let .Some(cr) = obj_field(fc0, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+            let .Some(txt) = obj_field(cr, "text") else { return .None }
+            let .Some(runs) = obj_field(txt, "runs") else { return .None }
+            let .Some(fr) = arr_at(runs, 0) else { return .None }
+            let .Some(tn) = obj_field(fr, "navigationEndpoint") else { return .None }
+            classified = classify_nav_endpoint(tn)
+        }
+        let .Some((p, k)) = classified else { return .None }
+        pid = p; kind = k
+    }
+    finish_list_item_ref(c, pid, kind)
+}
+
+priv fn finish_list_item_ref(c: std.json.Cursor, pid: str, kind: str) -> Option<CatalogItemRef> {
+    let .Some(flex_columns) = obj_field(c, "flexColumns") else { return .None }
+    let .Some(first_col) = arr_at(flex_columns, 0) else { return .None }
+    let .Some(col_renderer) = obj_field(first_col, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+    let .Some(text) = obj_field(col_renderer, "text") else { return .None }
+    let .Some(title) = join_runs_bounded(text, MAX_TEXT_BYTES) else { return .None }
+    let subtitle: Option<str> = .None
+    let .Some(second_col) = arr_at(flex_columns, 1) else {
+        return .Some(make_item_ref(c, pid, kind, title, subtitle, "thumbnail"))
+    }
+    let .Some(cr2) = obj_field(second_col, "musicResponsiveListItemFlexColumnRenderer") else {
+        return .Some(make_item_ref(c, pid, kind, title, subtitle, "thumbnail"))
+    }
+    let .Some(text2) = obj_field(cr2, "text") else {
+        return .Some(make_item_ref(c, pid, kind, title, subtitle, "thumbnail"))
+    }
+    subtitle = join_runs_bounded(text2, MAX_TEXT_BYTES)
+    .Some(make_item_ref(c, pid, kind, title, subtitle, "thumbnail"))
+}
+
+// ---- Catalog track parsing ------------------------------------------------------------
+
+priv struct TrackDefaults {
+    priv artists: Vec<str>
+    priv album: Option<str>
+    priv album_id: Option<str>
+    priv artwork_url: Option<str>
+    priv fallback_track_number: Option<u64>
+}
+
+/// Parses a `musicResponsiveListItemRenderer` cursor into a `CatalogTrack`.
+priv fn parse_catalog_track(c: std.json.Cursor, defaults: TrackDefaults) -> Option<CatalogTrack> {
+    let (video_id, music_video_type) = extract_list_item_video_id_and_type(c)
+    let .Some(vid) = video_id else { return .None }
+    let .Some(flex_columns) = obj_field(c, "flexColumns") else { return .None }
+    let .Some(first_col) = arr_at(flex_columns, 0) else { return .None }
+    let .Some(col_renderer) = obj_field(first_col, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+    let .Some(text) = obj_field(col_renderer, "text") else { return .None }
+    let .Some(title) = join_runs_bounded(text, MAX_TEXT_BYTES) else { return .None }
+
+    let explicit_badge = false
+    let .Some(badges) = obj_field(c, "badges") else { return parse_track_rest(c, vid, title, explicit_badge, music_video_type, flex_columns, defaults) }
+    explicit_badge = has_explicit_badge(badges)
+    parse_track_rest(c, vid, title, explicit_badge, music_video_type, flex_columns, defaults)
+}
+
+priv fn parse_track_rest(c: std.json.Cursor, vid: str, title: str, explicit_badge: bool, music_video_type: Option<str>, flex_columns: std.json.Cursor, defaults: TrackDefaults) -> Option<CatalogTrack> {
+    // Track number from index.
+    let track_number: Option<u64> = .None
+    let .Some(index) = obj_field(c, "index") else { return parse_track_duration(c, vid, title, explicit_badge, music_video_type, flex_columns, track_number, defaults) }
+    let .Some(idx_str) = join_runs_bounded(index, 16) else { return parse_track_duration(c, vid, title, explicit_badge, music_video_type, flex_columns, track_number, defaults) }
+    let n = std.num.parse_u64(idx_str) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if n >= 1 { track_number = .Some(n) }
+    parse_track_duration(c, vid, title, explicit_badge, music_video_type, flex_columns, track_number, defaults)
+}
+
+priv fn parse_track_duration(c: std.json.Cursor, vid: str, title: str, explicit_badge: bool, music_video_type: Option<str>, flex_columns: std.json.Cursor, track_number: Option<u64>, defaults: TrackDefaults) -> Option<CatalogTrack> {
+    let final_track_number = if track_number is .Some(_) { track_number } else { defaults.fallback_track_number }
+    let duration_ms: Option<u64> = .None
+    let .Some(fixed_columns) = obj_field(c, "fixedColumns") else { return parse_track_fields(c, vid, title, explicit_badge, music_video_type, flex_columns, final_track_number, duration_ms, defaults) }
+    let fc_idx: u64 = 0
+    while true {
+        let next = arr_at(fixed_columns, fc_idx)
+        if next is .None { break }
+        fc_idx += 1
+        let .Some(elem) = next else { break }
+        let .Some(cr) = obj_field(elem, "musicResponsiveListItemFixedColumnRenderer") else { continue }
+        let .Some(txt) = obj_field(cr, "text") else { continue }
+        let .Some(runs) = obj_field(txt, "runs") else { continue }
+        let r_idx: u64 = 0
+        while true {
+            let rn = arr_at(runs, r_idx)
+            if rn is .None { break }
+            r_idx += 1
+            let .Some(re) = rn else { break }
+            let .Some(rt) = str_field(re, "text") else { continue }
+            let ms = parse_duration_ms(rt)
+            if ms is .Some(v) { duration_ms = .Some(v); break }
+        }
+        if duration_ms is .Some(_) { break }
+    }
+    parse_track_fields(c, vid, title, explicit_badge, music_video_type, flex_columns, final_track_number, duration_ms, defaults)
+}
+
+priv fn parse_track_fields(c: std.json.Cursor, vid: str, title: str, explicit_badge: bool, music_video_type: Option<str>, flex_columns: std.json.Cursor, track_number: Option<u64>, duration_ms: Option<u64>, defaults: TrackDefaults) -> Option<CatalogTrack> {
+    let duration_ms = duration_ms
+    let artists = Vec.new<str>()
+    let fallback_artists = Vec.new<str>()
+    let album: Option<str> = .None
+    let album_id: Option<str> = .None
+    let is_video = false
+    if music_video_type is .Some(mvt) && mvt == "MUSIC_VIDEO_TYPE_OMV" { is_video = true }
+
+    let col_idx: u64 = 1
+    let scanning = true
+    while scanning {
+        let next = arr_at(flex_columns, col_idx)
+        if next is .None { break }
+        let .Some(col) = next else { break }
+        let .Some(cr) = obj_field(col, "musicResponsiveListItemFlexColumnRenderer") else { col_idx += 1; continue }
+        let .Some(txt) = obj_field(cr, "text") else { col_idx += 1; continue }
+        let .Some(runs) = obj_field(txt, "runs") else { col_idx += 1; continue }
+        let rs = true
+        while rs {
+            let rn = runs.next_elem() catch { std.json.Bad { .. } => break }
+            if rn is .Some(re) {
+                let .Some(rt) = str_field(re, "text") else { continue }
+                let trimmed = rt.trim()
+                if trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES || is_separator_or_label(trimmed) {
+                    if trimmed == "Video" { is_video = true }
+                    continue
+                }
+                let ms = parse_duration_ms(trimmed)
+                if ms is .Some(v) {
+                    if duration_ms is .None { duration_ms = .Some(v) }
+                    continue
+                }
+                let .Some(nav) = obj_field(re, "navigationEndpoint") else {
+                    if col_idx == 1 && !looks_like_stats(trimmed) && parse_year(trimmed) is .None {
+                        if fallback_artists.len() < MAX_ARTISTS && !vec_contains(fallback_artists, trimmed) {
+                            fallback_artists.push(trimmed)
+                        }
+                    }
+                    continue
+                }
+                let .Some(browse) = obj_field(nav, "browseEndpoint") else { continue }
+                let page_type = browse_page_type(browse)
+                if page_type is .Some(pt) {
+                    if pt == "MUSIC_PAGE_TYPE_ARTIST" || pt == "MUSIC_PAGE_TYPE_USER_CHANNEL" {
+                        if artists.len() < MAX_ARTISTS && !vec_contains(artists, trimmed) { artists.push(trimmed) }
+                    } else if pt == "MUSIC_PAGE_TYPE_ALBUM" {
+                        if album is .None {
+                            album = .Some(trimmed)
+                            let .Some(bid) = str_field(browse, "browseId") else { continue }
+                            let bid = bid.trim()
+                            if !bid.is_empty() && bid.len() <= MAX_ID_BYTES && all_id_chars(bid) { album_id = .Some(bid) }
+                        }
+                    }
+                } else if col_idx == 1 && !looks_like_stats(trimmed) && parse_year(trimmed) is .None {
+                    if fallback_artists.len() < MAX_ARTISTS && !vec_contains(fallback_artists, trimmed) { fallback_artists.push(trimmed) }
+                }
+            } else { rs = false }
+        }
+        col_idx += 1
+    }
+
+    if artists.is_empty() {
+        for i in 0..fallback_artists.len() { artists.push(fallback_artists[i].clone()) }
+    }
+    if artists.is_empty() {
+        for i in 0..defaults.artists.len() { artists.push(defaults.artists[i].clone()) }
+    }
+    if album is .None { album = defaults.album.clone() }
+    if album_id is .None { album_id = defaults.album_id.clone() }
+
+    let artwork_url: Option<str> = .None
+    let .Some(thumb) = obj_field(c, "thumbnail") else { return finish_catalog_track(vid, title, artists, album, album_id, track_number, duration_ms, artwork_url, explicit_badge, is_video, music_video_type) }
+    artwork_url = extract_catalog_artwork(thumb)
+    if artwork_url is .None { artwork_url = defaults.artwork_url.clone() }
+    finish_catalog_track(vid, title, artists, album, album_id, track_number, duration_ms, artwork_url, explicit_badge, is_video, music_video_type)
+}
+
+priv fn finish_catalog_track(vid: str, title: str, artists: Vec<str>, album: Option<str>, album_id: Option<str>, track_number: Option<u64>, duration_ms: Option<u64>, artwork_url: Option<str>, explicit_badge: bool, is_video: bool, music_video_type: Option<str>) -> Option<CatalogTrack> {
+    let source_label: Option<str> = .None
+    if !is_video {
+        if music_video_type is .Some(mvt) {
+            if mvt == "MUSIC_VIDEO_TYPE_ATV" { source_label = .Some("art_track") }
+            else if mvt == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" { source_label = .Some("official_audio") }
+        }
+    }
+    let hints = extract_edition_hints(title, explicit_badge, is_video, source_label)
+    let edition_hints: Option<EditionHints> = if has_edition_hints(hints) { .Some(hints) } else { .None }
+    .Some(CatalogTrack {
+        provider_id: vid.clone(), title: title.clone(), artists: artists.clone(), album: album.clone(), album_id: album_id.clone(),
+        track_number: track_number, disc_number: .None, duration_ms: duration_ms,
+        isrc: .None, artwork_url: artwork_url.clone(), edition_hints: edition_hints,
+    })
+}
+
+// ---- Artist/year extraction from runs -------------------------------------------------
+
+priv fn extract_artists_and_ids_from_runs(c: std.json.Cursor, allow_untyped: bool) -> (Vec<str>, Vec<str>) {
+    let artists = Vec.new<str>()
+    let artist_ids = Vec.new<str>()
+    let untyped = Vec.new<str>()
+    let .Some(runs) = obj_field(c, "runs") else { return (artists, artist_ids) }
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(elem) {
+            let .Some(text) = str_field(elem, "text") else { continue }
+            let trimmed = text.trim()
+            if trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES
+                || is_separator_or_label(trimmed) || parse_year(trimmed) is .Some(_)
+                || looks_like_stats(trimmed) { continue }
+            let .Some(nav) = obj_field(elem, "navigationEndpoint") else {
+                if allow_untyped && untyped.len() < MAX_ARTISTS && !vec_contains(untyped, trimmed) { untyped.push(trimmed) }
+                continue
+            }
+            let .Some(browse) = obj_field(nav, "browseEndpoint") else {
+                if allow_untyped && untyped.len() < MAX_ARTISTS && !vec_contains(untyped, trimmed) { untyped.push(trimmed) }
+                continue
+            }
+            let page_type = browse_page_type(browse)
+            if page_type is .Some(pt) && (pt == "MUSIC_PAGE_TYPE_ARTIST" || pt == "MUSIC_PAGE_TYPE_USER_CHANNEL") {
+                if artists.len() < MAX_ARTISTS && !vec_contains(artists, trimmed) {
+                    artists.push(trimmed)
+                    let .Some(bid) = str_field(browse, "browseId") else { continue }
+                    let bid = bid.trim()
+                    if !bid.is_empty() && bid.len() <= MAX_ID_BYTES && all_id_chars(bid) {
+                        if !vec_contains(artist_ids, bid) { artist_ids.push(bid) }
+                    }
+                }
+            } else if allow_untyped && page_type is .None && untyped.len() < MAX_ARTISTS && !vec_contains(untyped, trimmed) {
+                untyped.push(trimmed)
+            }
+        } else { scanning = false }
+    }
+    if artists.is_empty() && allow_untyped {
+        for i in 0..untyped.len() { artists.push(untyped[i].clone()) }
+    }
+    (artists, artist_ids)
+}
+
+priv fn extract_year_from_runs(c: std.json.Cursor) -> Option<u64> {
+    let .Some(runs) = obj_field(c, "runs") else { return .None }
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => return .None }
+        if next is .Some(elem) {
+            let .Some(text) = str_field(elem, "text") else { continue }
+            let year = parse_year(text)
+            if year is .Some(_) { return year }
+        } else { scanning = false }
+    }
+    .None
+}
+
+priv fn parse_track_count(c: std.json.Cursor) -> Option<u64> {
+    let .Some(runs) = obj_field(c, "runs") else { return .None }
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => return .None }
+        if next is .Some(elem) {
+            let .Some(text) = str_field(elem, "text") else { continue }
+            let trimmed = text.trim()
+            if trimmed.is_empty() { continue }
+            let space_idx: Option<u64> = .None
+            for i in 0..trimmed.len() {
+                let b = trimmed.byte(i)
+                if b == ' ' || b == '\t' || b == '\n' { space_idx = .Some(i); break }
+            }
+            let .Some(si) = space_idx else { continue }
+            let first = trimmed[0..si].clone()
+            let rest = trimmed[(si + 1)..].trim()
+            let rest_lower = ascii_lower(rest)
+            if rest_lower.is_empty() || rest_lower.contains("view") || rest_lower.contains("play")
+                || rest_lower.contains("hour") || rest_lower.contains("min") || rest_lower.contains("sec")
+                || rest_lower.contains("hr") || rest_lower.contains("subscriber") || rest_lower.contains("listener")
+                || rest_lower.contains("vue") || rest_lower.contains("heure") { continue }
+            let cleaned = std.text.with_capacity(first.len())
+            for i in 0..first.len() {
+                let b = first.byte(i)
+                if b == ',' { continue }
+                cleaned.push(std.text.from_scalar(b.to_u32()))
+            }
+            if cleaned.is_empty() { continue }
+            let all_digits = true
+            for i in 0..cleaned.len() {
+                let b = cleaned.byte(i)
+                if b < '0' || b > '9' { all_digits = false; break }
+            }
+            if !all_digits { continue }
+            let count = std.num.parse_u64(cleaned) catch {
+                std.Malformed { .. } => continue
+                std.Overflow { .. } => continue
+            }
+            return .Some(count)
+        } else { scanning = false }
+    }
+    .None
+}
+
+// ---- Playlist author extraction ----------------------------------------------------------
+
+priv fn extract_playlist_author(strapline: Option<std.json.Cursor>, facepile: Option<std.json.Cursor>, subtitle: Option<std.json.Cursor>) -> Option<str> {
+    if strapline is .Some(sp) {
+        let text = join_runs_bounded(sp, MAX_TEXT_BYTES)
+        if text is .Some(_) { return text }
+    }
+    if facepile is .Some(fp) {
+        let .Some(asvm) = obj_field(fp, "avatarStackViewModel") else { return extract_author_from_subtitle(subtitle) }
+        let .Some(text_obj) = obj_field(asvm, "text") else { return extract_author_from_subtitle(subtitle) }
+        let .Some(content) = str_field(text_obj, "content") else { return extract_author_from_subtitle(subtitle) }
+        let trimmed = content.trim()
+        if !trimmed.is_empty() && trimmed.len() <= MAX_TEXT_BYTES { return .Some(trimmed) }
+    }
+    extract_author_from_subtitle(subtitle)
+}
+
+priv fn extract_author_from_subtitle(subtitle: Option<std.json.Cursor>) -> Option<str> {
+    let .Some(sub) = subtitle else { return .None }
+    let .Some(runs) = obj_field(sub, "runs") else { return .None }
+    let parts = Vec.new<str>()
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(elem) {
+            let .Some(text) = str_field(elem, "text") else { continue }
+            let trimmed = text.trim()
+            if trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES
+                || is_separator_or_label(trimmed) || parse_year(trimmed) is .Some(_)
+                || looks_like_stats(trimmed) { continue }
+            parts.push(trimmed)
+        } else { scanning = false }
+    }
+    if parts.is_empty() { return .None }
+    let joined = std.text.join(parts, ", ")
+    .Some(truncate_utf8_str(joined, MAX_TEXT_BYTES))
+}
+
+// ---- Shelf parsing -----------------------------------------------------------------------
+
+priv fn parse_carousel_shelf(c: std.json.Cursor) -> Option<CatalogShelf> {
+    let .Some(header) = obj_field(c, "header") else { return .None }
+    let .Some(basic) = obj_field(header, "musicCarouselShelfBasicHeaderRenderer") else { return .None }
+    let .Some(title_cursor) = obj_field(basic, "title") else { return .None }
+    let .Some(title) = join_runs_bounded(title_cursor, MAX_TEXT_BYTES) else { return .None }
+    let shelf_id: Option<str> = .None
+    let .Some(runs) = obj_field(title_cursor, "runs") else { return parse_carousel_contents(c, title, shelf_id) }
+    let .Some(first_run) = arr_at(runs, 0) else { return parse_carousel_contents(c, title, shelf_id) }
+    let .Some(nav) = obj_field(first_run, "navigationEndpoint") else { return parse_carousel_contents(c, title, shelf_id) }
+    let .Some(browse) = obj_field(nav, "browseEndpoint") else { return parse_carousel_contents(c, title, shelf_id) }
+    let .Some(bid) = str_field(browse, "browseId") else { return parse_carousel_contents(c, title, shelf_id) }
+    let bid = bid.trim()
+    if !bid.is_empty() && bid.len() <= MAX_ID_BYTES && all_id_chars(bid) { shelf_id = .Some(bid) }
+    parse_carousel_contents(c, title, shelf_id)
+}
+
+priv fn parse_carousel_contents(c: std.json.Cursor, title: str, shelf_id: Option<str>) -> Option<CatalogShelf> {
+    let items = Vec.new<CatalogItemRef>()
+    let buttons = Vec.new<CatalogNavButton>()
+    let .Some(contents) = obj_field(c, "contents") else {
+        return .Some(CatalogShelf { title: title.clone(), shelf_id: shelf_id.clone(), items: items, buttons: buttons })
+    }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(entry) {
+            let .Some(two_row) = obj_field(entry, "musicTwoRowItemRenderer") else {
+                let .Some(list_item) = obj_field(entry, "musicResponsiveListItemRenderer") else {
+                    let .Some(nav_btn) = obj_field(entry, "musicNavigationButtonRenderer") else { continue }
+                    let btn = parse_nav_button(nav_btn)
+                    if btn is .Some(b) { buttons.push(b) }
+                    continue
+                }
+                let item = parse_list_item_ref(list_item)
+                if item is .Some(it) { items.push(it) }
+                continue
+            }
+            let item = parse_two_row_item(two_row)
+            if item is .Some(it) { items.push(it) }
+        } else { scanning = false }
+    }
+    if items.is_empty() && buttons.is_empty() { return .None }
+    .Some(CatalogShelf { title: title.clone(), shelf_id: shelf_id.clone(), items: items, buttons: buttons })
+}
+
+priv fn parse_music_shelf_as_catalog_shelf(c: std.json.Cursor) -> Option<CatalogShelf> {
+    let .Some(title_cursor) = obj_field(c, "title") else { return .None }
+    let .Some(title) = join_runs_bounded(title_cursor, MAX_TEXT_BYTES) else { return .None }
+    let shelf_id: Option<str> = .None
+    let .Some(bottom) = obj_field(c, "bottomEndpoint") else { return parse_music_shelf_contents(c, title, shelf_id) }
+    let .Some(browse) = obj_field(bottom, "browseEndpoint") else { return parse_music_shelf_contents(c, title, shelf_id) }
+    let .Some(bid) = str_field(browse, "browseId") else { return parse_music_shelf_contents(c, title, shelf_id) }
+    let bid = bid.trim()
+    if !bid.is_empty() && bid.len() <= MAX_ID_BYTES && all_id_chars(bid) { shelf_id = .Some(bid) }
+    parse_music_shelf_contents(c, title, shelf_id)
+}
+
+priv fn parse_music_shelf_contents(c: std.json.Cursor, title: str, shelf_id: Option<str>) -> Option<CatalogShelf> {
+    let items = Vec.new<CatalogItemRef>()
+    let buttons = Vec.new<CatalogNavButton>()
+    let .Some(contents) = obj_field(c, "contents") else {
+        return .Some(CatalogShelf { title: title.clone(), shelf_id: shelf_id.clone(), items: items, buttons: buttons })
+    }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(entry) {
+            let .Some(list_item) = obj_field(entry, "musicResponsiveListItemRenderer") else {
+                let .Some(two_row) = obj_field(entry, "musicTwoRowItemRenderer") else { continue }
+                let item = parse_two_row_item(two_row)
+                if item is .Some(it) { items.push(it) }
+                continue
+            }
+            let item = parse_list_item_ref(list_item)
+            if item is .Some(it) { items.push(it) }
+        } else { scanning = false }
+    }
+    if items.is_empty() { return .None }
+    .Some(CatalogShelf { title: title.clone(), shelf_id: shelf_id.clone(), items: items, buttons: buttons })
+}
+
+/// Parses a `musicNavigationButtonRenderer` cursor into a `CatalogNavButton`.
+/// Live-verified shape: label from `buttonText.runs[0].text`, color from
+/// `solid.leftStripeColor`, browse endpoint from `clickCommand.browseEndpoint`.
+priv fn parse_nav_button(c: std.json.Cursor) -> Option<CatalogNavButton> {
+    let .Some(button_text) = obj_field(c, "buttonText") else { return .None }
+    let .Some(runs) = obj_field(button_text, "runs") else { return .None }
+    let .Some(first_run) = arr_at(runs, 0) else { return .None }
+    let .Some(label) = str_field(first_run, "text") else { return .None }
+    if label.is_empty() { return .None }
+    let color_argb: Option<u64> = .None
+    let .Some(solid) = obj_field(c, "solid") else { return finish_nav_button(label, color_argb, c) }
+    color_argb = u64_field(solid, "leftStripeColor")
+    finish_nav_button(label, color_argb, c)
+}
+
+priv fn finish_nav_button(label: str, color_argb: Option<u64>, c: std.json.Cursor) -> Option<CatalogNavButton> {
+    let .Some(click_command) = obj_field(c, "clickCommand") else { return .None }
+    let .Some(browse) = obj_field(click_command, "browseEndpoint") else { return .None }
+    let .Some(browse_id) = str_field(browse, "browseId") else { return .None }
+    if browse_id.is_empty() { return .None }
+    let params = str_field(browse, "params")
+    .Some(CatalogNavButton { label: label.clone(), color_argb: color_argb, browse_id: browse_id, params: params })
+}
+
+/// Parses a `gridRenderer` cursor into a `CatalogShelf` of navigation buttons.
+priv fn parse_grid_shelf(c: std.json.Cursor, title: str) -> Option<CatalogShelf> {
+    let items = Vec.new<CatalogItemRef>()
+    let buttons = Vec.new<CatalogNavButton>()
+    let .Some(grid_items) = obj_field(c, "items") else {
+        return .Some(CatalogShelf { title: title.clone(), shelf_id: .None, items: items, buttons: buttons })
+    }
+    let scanning = true
+    while scanning {
+        let next = grid_items.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(entry) {
+            let .Some(nav_btn) = obj_field(entry, "musicNavigationButtonRenderer") else { continue }
+            let btn = parse_nav_button(nav_btn)
+            if btn is .Some(b) { buttons.push(b) }
+        } else { scanning = false }
+    }
+    if buttons.is_empty() { return .None }
+    .Some(CatalogShelf { title: title.clone(), shelf_id: .None, items: items, buttons: buttons })
+}
+
+// ---- Section list extraction ---------------------------------------------------------------
+
+priv fn extract_section_list_from_tabs(tabs: std.json.Cursor) -> Option<std.json.Cursor> {
+    let idx: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = arr_at(tabs, idx)
+        if next is .Some(_) { idx += 1 }
+        if next is .Some(tab_entry) {
+            let .Some(tab_renderer) = obj_field(tab_entry, "tabRenderer") else { continue }
+            let .Some(content) = obj_field(tab_renderer, "content") else { continue }
+            let .Some(section_list) = obj_field(content, "sectionListRenderer") else { continue }
+            return .Some(section_list)
+        } else { scanning = false }
+    }
+    .None
+}
+
+priv fn find_section_list(contents: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(single) = obj_field(contents, "singleColumnBrowseResultsRenderer") else {
+        let .Some(two_col) = obj_field(contents, "twoColumnBrowseResultsRenderer") else { return .None }
+        let .Some(secondary) = obj_field(two_col, "secondaryContents") else {
+            let .Some(tabs) = obj_field(two_col, "tabs") else { return .None }
+            return extract_section_list_from_tabs(tabs)
+        }
+        let .Some(section_list) = obj_field(secondary, "sectionListRenderer") else {
+            let .Some(tabs) = obj_field(two_col, "tabs") else { return .None }
+            return extract_section_list_from_tabs(tabs)
+        }
+        return .Some(section_list)
+    }
+    let .Some(tabs) = obj_field(single, "tabs") else { return .None }
+    extract_section_list_from_tabs(tabs)
+}
+
+// ---- Browse response decoding ------------------------------------------------------------
+
+priv fn decode_browse_response(body: Vec<u8>) -> Result<std.json.Cursor, vehicoule.sdk.contract.PluginError> {
+    if body.len() > MAX_BROWSE_RESPONSE_BYTES {
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response too large")
+            .with_provider_code("BROWSE_TOO_LARGE"))
+    }
+    let cursor = std.json.Cursor.new(body.view_of())
+    let .Some(err_obj) = obj_field(cursor, "error") else { return .Ok(cursor) }
+    let code = u64_field(err_obj, "code")
+    if code is .Some(404) {
+        return .Err(vehicoule.sdk.contract.PluginError.no_match("Catalog item not found").with_provider_code("HTTP_404"))
+    }
+    if code is .Some(401) || code is .Some(403) {
+        let c = code ?? 0
+        return .Err(vehicoule.sdk.contract.PluginError.unavailable("Catalog item unavailable").with_provider_code("HTTP_$c"))
+    }
+    if code is .Some(429) {
+        return .Err(vehicoule.sdk.contract.PluginError.rate_limited("Catalog rate limited", .None).with_provider_code("HTTP_429"))
+    }
+    if code is .Some(c) {
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Upstream catalog error").with_provider_code("HTTP_$c"))
+    }
+    .Err(vehicoule.sdk.contract.PluginError.transient("Upstream catalog error"))
+}
+
+priv fn malformed(code: str) -> vehicoule.sdk.contract.PluginError {
+    vehicoule.sdk.contract.PluginError.transient("Malformed catalog browse response").with_provider_code(code.clone())
+}
+
+// ---- Response parsers -----------------------------------------------------------------------
+
+priv fn parse_catalog_home_response(body: Vec<u8>, is_continuation: bool) -> Result<CatalogHomeOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let section_list: Option<std.json.Cursor> = .None
+    if is_continuation {
+        let .Some(cc) = obj_field(root, "continuationContents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(slc) = obj_field(cc, "sectionListContinuation") else {
+            let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            section_list = find_section_list(contents)
+            let .Some(sl) = section_list else { return .Err(malformed("BROWSE_MALFORMED")) }
+            return parse_home_section_list(sl)
+        }
+        section_list = .Some(slc)
+    } else {
+        let .Some(contents) = obj_field(root, "contents") else {
+            let .Some(cc) = obj_field(root, "continuationContents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            let .Some(slc) = obj_field(cc, "sectionListContinuation") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            return parse_home_section_list(slc)
+        }
+        section_list = find_section_list(contents)
+        if section_list is .None {
+            let .Some(cc) = obj_field(root, "continuationContents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            let .Some(slc) = obj_field(cc, "sectionListContinuation") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            section_list = .Some(slc)
+        }
+    }
+    let .Some(sl) = section_list else { return .Err(malformed("BROWSE_MALFORMED")) }
+    parse_home_section_list(sl)
+}
+
+priv fn parse_home_section_list(section_list: std.json.Cursor) -> Result<CatalogHomeOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation: Option<str> = .None
+    let .Some(cont_arr) = obj_field(section_list, "continuations") else { return parse_home_contents(section_list, continuation) }
+    continuation = extract_continuation_token(cont_arr)
+    parse_home_contents(section_list, continuation)
+}
+
+priv fn parse_home_contents(section_list: std.json.Cursor, continuation: Option<str>) -> Result<CatalogHomeOutput, vehicoule.sdk.contract.PluginError> {
+    let shelves = Vec.new<CatalogShelf>()
+    let continuation = continuation.clone()
+    let .Some(contents) = obj_field(section_list, "contents") else {
+        return .Ok(CatalogHomeOutput { shelves: shelves, continuation: continuation.clone() })
+    }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else {
+                let .Some(music_shelf) = obj_field(section, "musicShelfRenderer") else {
+                    let .Some(cont_item) = obj_field(section, "continuationItemRenderer") else { continue }
+                    if continuation is .None { continuation = extract_continuation_item_token(cont_item) }
+                    continue
+                }
+                if continuation is .None {
+                    let .Some(sc) = obj_field(music_shelf, "continuations") else { continue }
+                    continuation = extract_continuation_token(sc)
+                }
+                let shelf = parse_music_shelf_as_catalog_shelf(music_shelf)
+                if shelf is .Some(s) { shelves.push(s) }
+                continue
+            }
+            let shelf = parse_carousel_shelf(carousel)
+            if shelf is .Some(s) { shelves.push(s) }
+        } else { scanning = false }
+    }
+    .Ok(CatalogHomeOutput { shelves: shelves, continuation: continuation.clone() })
+}
+
+// ---- Album response parser ------------------------------------------------------------------
+
+priv fn parse_catalog_album_response(body: Vec<u8>, provider_id: str) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let header: Option<std.json.Cursor> = obj_field(root, "header")
+    // Unwrap editable header.
+    let header = header
+    if header is .Some(h) {
+        let .Some(editable) = obj_field(h, "musicEditablePlaylistDetailHeaderRenderer") else { return parse_album_main(root, provider_id, header) }
+        let .Some(inner) = obj_field(editable, "header") else { return parse_album_main(root, provider_id, header) }
+        return parse_album_main(root, provider_id, .Some(inner))
+    }
+    parse_album_main(root, provider_id, header)
+}
+
+priv fn parse_album_main(root: std.json.Cursor, provider_id: str, header: Option<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+    let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    // Collect all section lists.
+    let section_lists = Vec.new<std.json.Cursor>()
+    let .Some(two_col) = obj_field(contents, "twoColumnBrowseResultsRenderer") else {
+        let .Some(single) = obj_field(contents, "singleColumnBrowseResultsRenderer") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(tabs) = obj_field(single, "tabs") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(sl) = extract_section_list_from_tabs(tabs) else { return .Err(malformed("BROWSE_MALFORMED")) }
+        section_lists.push(sl)
+        return parse_album_with_sections(root, provider_id, header, section_lists)
+    }
+    let .Some(tabs) = obj_field(two_col, "tabs") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(left_sl) = extract_section_list_from_tabs(tabs) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    section_lists.push(left_sl)
+    let .Some(secondary) = obj_field(two_col, "secondaryContents") else { return parse_album_with_sections(root, provider_id, header, section_lists) }
+    let .Some(right_sl) = obj_field(secondary, "sectionListRenderer") else { return parse_album_with_sections(root, provider_id, header, section_lists) }
+    section_lists.push(right_sl)
+    parse_album_with_sections(root, provider_id, header, section_lists)
+}
+
+priv fn parse_album_with_sections(root: std.json.Cursor, provider_id: str, header: Option<std.json.Cursor>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+    // Find header if not at top level.
+    let header = header
+    if header is .None {
+        for si in 0..section_lists.len() {
+            let sl = section_lists[si]
+            let .Some(contents_arr) = obj_field(sl, "contents") else { continue }
+            let idx: u64 = 0
+            while true {
+                let next = arr_at(contents_arr, idx)
+                if next is .None { break }
+                idx += 1
+                let .Some(section) = next else { break }
+                let rh = obj_field(section, "musicResponsiveHeaderRenderer")
+                if rh is .Some(_) { header = .Some(section); break }
+                let dh = obj_field(section, "musicDetailHeaderRenderer")
+                if dh is .Some(_) { header = .Some(section); break }
+            }
+            if header is .Some(_) { break }
+        }
+    }
+    let .Some(h) = header else { return .Err(malformed("BROWSE_MALFORMED")) }
+
+    // Parse header fields.
+    let title: str = ""
+    let artists = Vec.new<str>()
+    let artist_ids = Vec.new<str>()
+    let year: Option<u64> = .None
+    let artwork_url: Option<str> = .None
+    let description: Option<str> = .None
+
+    let .Some(responsive) = obj_field(h, "musicResponsiveHeaderRenderer") else {
+        let .Some(detail) = obj_field(h, "musicDetailHeaderRenderer") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(t) = obj_field(detail, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(ts) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+        title = ts
+        let .Some(sub) = obj_field(detail, "subtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        let (a, aid) = extract_artists_and_ids_from_runs(sub, true)
+        for i in 0..a.len() { artists.push(a[i].clone()) }
+        for i in 0..aid.len() { artist_ids.push(aid[i].clone()) }
+        year = extract_year_from_runs(sub)
+        if year is .None {
+            let .Some(ss) = obj_field(detail, "secondSubtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+            year = extract_year_from_runs(ss)
+        }
+        let .Some(thumb) = obj_field(detail, "thumbnail") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        artwork_url = extract_catalog_artwork(thumb)
+        let .Some(desc) = obj_field(detail, "description") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        description = extract_description(desc)
+        return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists)
+    }
+    let .Some(t) = obj_field(responsive, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(ts) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    title = ts
+    let .Some(strapline) = obj_field(responsive, "straplineTextOne") else {
+        let .Some(sub) = obj_field(responsive, "subtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        let (a, aid) = extract_artists_and_ids_from_runs(sub, true)
+        for i in 0..a.len() { artists.push(a[i].clone()) }
+        for i in 0..aid.len() { artist_ids.push(aid[i].clone()) }
+        year = extract_year_from_runs(sub)
+        let .Some(thumb) = obj_field(responsive, "thumbnail") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        artwork_url = extract_catalog_artwork(thumb)
+        let .Some(desc) = obj_field(responsive, "description") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        description = extract_description(desc)
+        return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists)
+    }
+    let (a, aid) = extract_artists_and_ids_from_runs(strapline, true)
+    for i in 0..a.len() { artists.push(a[i].clone()) }
+    for i in 0..aid.len() { artist_ids.push(aid[i].clone()) }
+    if artists.is_empty() {
+        let .Some(sub) = obj_field(responsive, "subtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        let (a2, aid2) = extract_artists_and_ids_from_runs(sub, false)
+        for i in 0..a2.len() { artists.push(a2[i].clone()) }
+        for i in 0..aid2.len() { artist_ids.push(aid2[i].clone()) }
+    }
+    let .Some(sub) = obj_field(responsive, "subtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+    year = extract_year_from_runs(sub)
+    if year is .None {
+        let .Some(ss) = obj_field(responsive, "secondSubtitle") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+        year = extract_year_from_runs(ss)
+    }
+    let .Some(thumb) = obj_field(responsive, "thumbnail") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+    artwork_url = extract_catalog_artwork(thumb)
+    let .Some(desc) = obj_field(responsive, "description") else { return finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists) }
+    description = extract_description(desc)
+    finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists)
+}
+
+priv fn finish_album(provider_id: str, title: str, artists: Vec<str>, artist_ids: Vec<str>, year: Option<u64>, artwork_url: Option<str>, description: Option<str>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+    let tracks = Vec.new<CatalogTrack>()
+    let description = description.clone()
+    let defaults = TrackDefaults {
+        artists: artists.clone(), album: .Some(title.clone()), album_id: .Some(provider_id.clone()),
+        artwork_url: artwork_url.clone(), fallback_track_number: .None,
+    }
+    for si in 0..section_lists.len() {
+        let sl = section_lists[si]
+        let .Some(contents_arr) = obj_field(sl, "contents") else { continue }
+        let idx: u64 = 0
+        while true {
+            let next = arr_at(contents_arr, idx)
+            if next is .None { break }
+            idx += 1
+            let .Some(section) = next else { break }
+            if description is .None {
+                let ds = obj_field(section, "musicDescriptionShelfRenderer")
+                if ds is .Some(d) {
+                    let desc = obj_field(d, "description")
+                    if desc is .Some(dd) { description = join_description_runs(dd) }
+                    continue
+                }
+            }
+            let shelf = obj_field(section, "musicShelfRenderer")
+            if shelf is .Some(sh) {
+                parse_album_shelf_items(sh, defaults, mut tracks)
+                continue
+            }
+            let ps = obj_field(section, "musicPlaylistShelfRenderer")
+            if ps is .Some(p) { parse_album_shelf_items(p, defaults, mut tracks) }
+        }
+    }
+    .Ok(CatalogAlbumOutput {
+        provider_id: provider_id.clone(), title: title.clone(), artists: artists.clone(), artist_ids: artist_ids.clone(),
+        year: year, artwork_url: artwork_url.clone(), description: description.clone(), tracks: tracks,
+    })
+}
+
+priv fn parse_album_shelf_items(shelf: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>) -> () {
+    if !tracks.is_empty() { return }
+    let .Some(contents) = obj_field(shelf, "contents") else { return }
+    let idx: u64 = 0
+    while true {
+        let next = arr_at(contents, idx)
+        if next is .None { break }
+        let .Some(entry) = next else { break }
+        idx += 1
+        let .Some(li) = obj_field(entry, "musicResponsiveListItemRenderer") else { continue }
+        let td = TrackDefaults {
+            artists: defaults.artists.clone(), album: defaults.album.clone(), album_id: defaults.album_id.clone(),
+            artwork_url: defaults.artwork_url.clone(), fallback_track_number: .Some(idx),
+        }
+        let track = parse_catalog_track(li, td)
+        if track is .Some(t) { tracks.push(t) }
+    }
+}
+
+// ---- Artist response parser ------------------------------------------------------------------
+
+priv fn parse_catalog_artist_response(body: Vec<u8>, provider_id: str) -> Result<CatalogArtistOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let .Some(header) = obj_field(root, "header") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let name: str = ""
+    let artwork_url: Option<str> = .None
+    let description: Option<str> = .None
+    let .Some(immersive) = obj_field(header, "musicImmersiveHeaderRenderer") else {
+        let .Some(visual) = obj_field(header, "musicVisualHeaderRenderer") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(t) = obj_field(visual, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(ns) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+        name = ns
+        let .Some(ft) = obj_field(visual, "foregroundThumbnail") else {
+            let .Some(thumb) = obj_field(visual, "thumbnail") else { return parse_artist_contents(root, provider_id, name, artwork_url, description) }
+            artwork_url = extract_catalog_artwork(thumb)
+            return parse_artist_contents(root, provider_id, name, artwork_url, description)
+        }
+        artwork_url = extract_catalog_artwork(ft)
+        if artwork_url is .None {
+            let .Some(thumb) = obj_field(visual, "thumbnail") else { return parse_artist_contents(root, provider_id, name, artwork_url, description) }
+            artwork_url = extract_catalog_artwork(thumb)
+        }
+        return parse_artist_contents(root, provider_id, name, artwork_url, description)
+    }
+    let .Some(t) = obj_field(immersive, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(ns) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    name = ns
+    let .Some(thumb) = obj_field(immersive, "thumbnail") else { return parse_artist_contents(root, provider_id, name, artwork_url, description) }
+    artwork_url = extract_catalog_artwork(thumb)
+    let .Some(desc) = obj_field(immersive, "description") else { return parse_artist_contents(root, provider_id, name, artwork_url, description) }
+    description = extract_description(desc)
+    parse_artist_contents(root, provider_id, name, artwork_url, description)
+}
+
+priv fn parse_artist_contents(root: std.json.Cursor, provider_id: str, name: str, artwork_url: Option<str>, description: Option<str>) -> Result<CatalogArtistOutput, vehicoule.sdk.contract.PluginError> {
+    let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(section_list) = find_section_list(contents) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let default_artists = Vec.new<str>()
+    default_artists.push(name.clone())
+    let top_tracks = Vec.new<CatalogTrack>()
+    let shelves = Vec.new<CatalogShelf>()
+    let description = description.clone()
+    let .Some(contents_arr) = obj_field(section_list, "contents") else {
+        return .Ok(CatalogArtistOutput { provider_id: provider_id.clone(), name: name.clone(), artwork_url: artwork_url.clone(), description: description.clone(), top_tracks: top_tracks, shelves: shelves })
+    }
+    let scanning = true
+    while scanning {
+        let next = contents_arr.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(ds) = obj_field(section, "musicDescriptionShelfRenderer") else {
+                let .Some(ms) = obj_field(section, "musicShelfRenderer") else {
+                    let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else { continue }
+                    let shelf = parse_carousel_shelf(carousel)
+                    if shelf is .Some(s) { shelves.push(s) }
+                    continue
+                }
+                if top_tracks.is_empty() {
+                    let defaults = TrackDefaults { artists: default_artists.clone(), album: .None, album_id: .None, artwork_url: .None, fallback_track_number: .None }
+                    let .Some(msc) = obj_field(ms, "contents") else { continue }
+                    let rs = true
+                    while rs {
+                        let rn = msc.next_elem() catch { std.json.Bad { .. } => break }
+                        if rn is .Some(entry) {
+                            let .Some(li) = obj_field(entry, "musicResponsiveListItemRenderer") else { continue }
+                            let track = parse_catalog_track(li, defaults)
+                            if track is .Some(t) { top_tracks.push(t) }
+                        } else { rs = false }
+                    }
+                } else {
+                    let shelf = parse_music_shelf_as_catalog_shelf(ms)
+                    if shelf is .Some(s) { shelves.push(s) }
+                }
+                continue
+            }
+            if description is .None {
+                let .Some(d) = obj_field(ds, "description") else { continue }
+                description = join_description_runs(d)
+            }
+        } else { scanning = false }
+    }
+    .Ok(CatalogArtistOutput { provider_id: provider_id.clone(), name: name.clone(), artwork_url: artwork_url.clone(), description: description.clone(), top_tracks: top_tracks, shelves: shelves })
+}
+
+// ---- Playlist response parser ----------------------------------------------------------------
+
+priv fn parse_catalog_playlist_response(body: Vec<u8>, provider_id: str, is_continuation: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let tracks = Vec.new<CatalogTrack>()
+    let continuation: Option<str> = .None
+    let found_container = false
+    // Handle continuationContents.
+    let .Some(cc) = obj_field(root, "continuationContents") else { return parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found_container) }
+    let .Some(psc) = obj_field(cc, "musicPlaylistShelfContinuation") else {
+        let .Some(msc) = obj_field(cc, "musicShelfContinuation") else {
+            let .Some(slc) = obj_field(cc, "sectionListContinuation") else { return parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found_container) }
+            found_container = true
+            let .Some(sc) = obj_field(slc, "continuations") else { return parse_playlist_slc_contents(slc, root, provider_id, is_continuation, mut tracks, continuation, found_container) }
+            continuation = extract_continuation_token(sc)
+            return parse_playlist_slc_contents(slc, root, provider_id, is_continuation, mut tracks, continuation, found_container)
+        }
+        found_container = true
+        let .Some(sc) = obj_field(msc, "continuations") else { return parse_playlist_shelf_cont_contents(msc, root, provider_id, is_continuation, mut tracks, continuation, found_container) }
+        continuation = extract_continuation_token(sc)
+        return parse_playlist_shelf_cont_contents(msc, root, provider_id, is_continuation, mut tracks, continuation, found_container)
+    }
+    found_container = true
+    let .Some(sc) = obj_field(psc, "continuations") else { return parse_playlist_shelf_cont_contents(psc, root, provider_id, is_continuation, mut tracks, continuation, found_container) }
+    continuation = extract_continuation_token(sc)
+    parse_playlist_shelf_cont_contents(psc, root, provider_id, is_continuation, mut tracks, continuation, found_container)
+}
+
+priv fn parse_playlist_slc_contents(slc: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let .Some(contents) = obj_field(slc, "contents") else { return parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found) }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(shelf) = obj_field(section, "musicPlaylistShelfRenderer") else {
+                let .Some(shelf2) = obj_field(section, "musicShelfRenderer") else {
+                    let .Some(ci) = obj_field(section, "continuationItemRenderer") else { continue }
+                    if continuation is .None { continuation = extract_continuation_item_token(ci) }
+                    continue
+                }
+                if continuation is .None {
+                    let .Some(sc) = obj_field(shelf2, "continuations") else { return parse_playlist_shelf_entries_then_main(shelf2, root, provider_id, is_continuation, mut tracks, continuation, found) }
+                    continuation = extract_continuation_token(sc)
+                }
+                return parse_playlist_shelf_entries_then_main(shelf2, root, provider_id, is_continuation, mut tracks, continuation, found)
+            }
+            if continuation is .None {
+                let .Some(sc) = obj_field(shelf, "continuations") else { return parse_playlist_shelf_entries_then_main(shelf, root, provider_id, is_continuation, mut tracks, continuation, found) }
+                continuation = extract_continuation_token(sc)
+            }
+            return parse_playlist_shelf_entries_then_main(shelf, root, provider_id, is_continuation, mut tracks, continuation, found)
+        } else { scanning = false }
+    }
+    parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found)
+}
+
+priv fn parse_playlist_shelf_cont_contents(shelf: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    parse_playlist_shelf_entries(shelf, mut tracks, continuation)
+    parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found)
+}
+
+priv fn parse_playlist_shelf_entries_then_main(shelf: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = parse_playlist_shelf_entries(shelf, mut tracks, continuation)
+    parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found)
+}
+
+priv fn parse_playlist_shelf_entries(shelf: std.json.Cursor, mut tracks: Vec<CatalogTrack>, continuation: Option<str>) -> Option<str> {
+    let continuation = continuation.clone()
+    let empty_artists = Vec.new<str>()
+    let defaults = TrackDefaults { artists: empty_artists, album: .None, album_id: .None, artwork_url: .None, fallback_track_number: .None }
+    let .Some(contents) = obj_field(shelf, "contents") else { return continuation }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(entry) {
+            let .Some(li) = obj_field(entry, "musicResponsiveListItemRenderer") else {
+                let .Some(ci) = obj_field(entry, "continuationItemRenderer") else { continue }
+                if continuation is .None { continuation = extract_continuation_item_token(ci) }
+                continue
+            }
+            let track = parse_catalog_track(li, defaults)
+            if track is .Some(t) { tracks.push(t) }
+        } else { scanning = false }
+    }
+    continuation
+}
+
+priv fn parse_playlist_main(root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let header: Option<std.json.Cursor> = obj_field(root, "header")
+    let header = header
+    if header is .Some(h) {
+        let .Some(editable) = obj_field(h, "musicEditablePlaylistDetailHeaderRenderer") else { return parse_playlist_with_header(root, provider_id, is_continuation, header, mut tracks, continuation, found) }
+        let .Some(inner) = obj_field(editable, "header") else { return parse_playlist_with_header(root, provider_id, is_continuation, header, mut tracks, continuation, found) }
+        return parse_playlist_with_header(root, provider_id, is_continuation, .Some(inner), mut tracks, continuation, found)
+    }
+    parse_playlist_with_header(root, provider_id, is_continuation, header, mut tracks, continuation, found)
+}
+
+priv fn parse_playlist_with_header(root: std.json.Cursor, provider_id: str, is_continuation: bool, header: Option<std.json.Cursor>, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let .Some(contents) = obj_field(root, "contents") else {
+        if is_continuation && found {
+            return .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: provider_id.clone(), author: .None, artwork_url: .None, description: .None, track_count: .None, tracks: tracks.clone(), continuation: continuation.clone() })
+        }
+        return .Err(malformed("BROWSE_MALFORMED"))
+    }
+    let title: str = ""
+    let author: Option<str> = .None
+    let artwork_url: Option<str> = .None
+    let description: Option<str> = .None
+    let track_count: Option<u64> = .None
+    if header is .Some(h) {
+        let .Some(responsive) = obj_field(h, "musicResponsiveHeaderRenderer") else {
+            let .Some(detail) = obj_field(h, "musicDetailHeaderRenderer") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            let .Some(t) = obj_field(detail, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+            let .Some(ts) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+            title = ts
+            let .Some(sub) = obj_field(detail, "subtitle") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+            author = extract_playlist_author(.None, .None, .Some(sub))
+            let .Some(thumb) = obj_field(detail, "thumbnail") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+            artwork_url = extract_catalog_artwork(thumb)
+            let .Some(desc) = obj_field(detail, "description") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+            description = extract_description(desc)
+            let .Some(ss) = obj_field(detail, "secondSubtitle") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+            track_count = parse_track_count(ss)
+            return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation)
+        }
+        let .Some(t) = obj_field(responsive, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+        let .Some(ts) = join_runs_bounded(t, MAX_TEXT_BYTES) else { return .Err(malformed("BROWSE_MALFORMED")) }
+        title = ts
+        let strapline: Option<std.json.Cursor> = obj_field(responsive, "straplineTextOne")
+        let facepile: Option<std.json.Cursor> = obj_field(responsive, "facepile")
+        let subtitle: Option<std.json.Cursor> = obj_field(responsive, "subtitle")
+        author = extract_playlist_author(strapline, facepile, subtitle)
+        let .Some(thumb) = obj_field(responsive, "thumbnail") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+        artwork_url = extract_catalog_artwork(thumb)
+        let .Some(desc) = obj_field(responsive, "description") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+        description = extract_description(desc)
+        let .Some(ss) = obj_field(responsive, "secondSubtitle") else { return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation) }
+        track_count = parse_track_count(ss)
+        return parse_playlist_tracks(root, provider_id, title, author, artwork_url, description, track_count, mut tracks, continuation)
+    }
+    if is_continuation && found {
+        return .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: provider_id.clone(), author: .None, artwork_url: .None, description: .None, track_count: .None, tracks: tracks.clone(), continuation: continuation.clone() })
+    }
+    .Err(malformed("BROWSE_MALFORMED"))
+}
+
+priv fn parse_playlist_tracks(root: std.json.Cursor, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, description: Option<str>, track_count: Option<u64>, mut tracks: Vec<CatalogTrack>, continuation: Option<str>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let description = description.clone()
+    let .Some(contents) = obj_field(root, "contents") else {
+        return .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: title.clone(), author: author.clone(), artwork_url: artwork_url.clone(), description: description.clone(), track_count: track_count, tracks: tracks.clone(), continuation: continuation.clone() })
+    }
+    let empty_artists = Vec.new<str>()
+    let defaults = TrackDefaults { artists: empty_artists, album: .None, album_id: .None, artwork_url: .None, fallback_track_number: .None }
+    let .Some(two_col) = obj_field(contents, "twoColumnBrowseResultsRenderer") else {
+        let .Some(single) = obj_field(contents, "singleColumnBrowseResultsRenderer") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+        let .Some(tabs) = obj_field(single, "tabs") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+        let .Some(sl) = extract_section_list_from_tabs(tabs) else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+        if continuation is .None {
+            let .Some(sc) = obj_field(sl, "continuations") else { return parse_playlist_sl(sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+            continuation = extract_continuation_token(sc)
+        }
+        return parse_playlist_sl(sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+    }
+    let .Some(tabs) = obj_field(two_col, "tabs") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    let .Some(left_sl) = extract_section_list_from_tabs(tabs) else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    parse_playlist_sl(left_sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+    let .Some(secondary) = obj_field(two_col, "secondaryContents") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    let .Some(right_sl) = obj_field(secondary, "sectionListRenderer") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    if continuation is .None {
+        let .Some(sc) = obj_field(right_sl, "continuations") else { return parse_playlist_sl(right_sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+        continuation = extract_continuation_token(sc)
+    }
+    parse_playlist_sl(right_sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+}
+
+priv fn parse_playlist_sl(sl: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let description = description.clone()
+    let .Some(contents) = obj_field(sl, "contents") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            if description is .None {
+                let .Some(ds) = obj_field(section, "musicDescriptionShelfRenderer") else { return parse_playlist_section(section, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+                let .Some(d) = obj_field(ds, "description") else { return parse_playlist_section(section, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+                description = join_description_runs(d)
+                continue
+            }
+            return parse_playlist_section(section, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+        } else { scanning = false }
+    }
+    finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation)
+}
+
+priv fn parse_playlist_section(section: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let .Some(shelf) = obj_field(section, "musicPlaylistShelfRenderer") else {
+        let .Some(shelf2) = obj_field(section, "musicShelfRenderer") else {
+            let .Some(ci) = obj_field(section, "continuationItemRenderer") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+            if continuation is .None { continuation = extract_continuation_item_token(ci) }
+            return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation)
+        }
+        if continuation is .None {
+            let .Some(sc) = obj_field(shelf2, "continuations") else { return parse_playlist_shelf_contents(shelf2, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+            continuation = extract_continuation_token(sc)
+        }
+        return parse_playlist_shelf_contents(shelf2, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+    }
+    if continuation is .None {
+        let .Some(sc) = obj_field(shelf, "continuations") else { return parse_playlist_shelf_contents(shelf, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count) }
+        continuation = extract_continuation_token(sc)
+    }
+    parse_playlist_shelf_contents(shelf, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
+}
+
+priv fn parse_playlist_shelf_contents(shelf: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation.clone()
+    let .Some(contents) = obj_field(shelf, "contents") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(entry) {
+            let .Some(li) = obj_field(entry, "musicResponsiveListItemRenderer") else {
+                let .Some(ci) = obj_field(entry, "continuationItemRenderer") else { continue }
+                if continuation is .None { continuation = extract_continuation_item_token(ci) }
+                continue
+            }
+            let track = parse_catalog_track(li, defaults)
+            if track is .Some(t) { tracks.push(t) }
+        } else { scanning = false }
+    }
+    finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation)
+}
+
+priv fn finish_playlist(provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, description: Option<str>, track_count: Option<u64>, tracks: Vec<CatalogTrack>, continuation: Option<str>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: title.clone(), author: author.clone(), artwork_url: artwork_url.clone(), description: description.clone(), track_count: track_count, tracks: tracks.clone(), continuation: continuation.clone() })
+}
+
+// ---- Explore response parser (NEW - live-verified FEmusic_explore) ---------------------------
+
+priv fn parse_catalog_explore_response(body: Vec<u8>) -> Result<CatalogExploreOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(section_list) = find_section_list(contents) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(contents_arr) = obj_field(section_list, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let shelves = Vec.new<CatalogShelf>()
+    let idx: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = contents_arr.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(grid) = obj_field(section, "gridRenderer") else {
+                let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else { idx += 1; continue }
+                let shelf = parse_carousel_shelf(carousel)
+                if shelf is .Some(s) { shelves.push(s) }
+                idx += 1
+                continue
+            }
+            let grid_title = if idx == 0 { "Explore" } else { "Browse" }
+            let shelf = parse_grid_shelf(grid, grid_title)
+            if shelf is .Some(s) { shelves.push(s) }
+            idx += 1
+        } else { scanning = false }
+    }
+    .Ok(CatalogExploreOutput { shelves: shelves })
+}
+
+// ---- Moods & Genres response parser (NEW) ------------------------------------------------------
+
+priv fn parse_catalog_moods_genres_response(body: Vec<u8>) -> Result<CatalogMoodsGenresOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(section_list) = find_section_list(contents) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(contents_arr) = obj_field(section_list, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let shelves = Vec.new<CatalogShelf>()
+    let idx: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = contents_arr.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(grid) = obj_field(section, "gridRenderer") else { idx += 1; continue }
+            let grid_title = if idx == 0 { "Moods" } else { "Genres" }
+            let shelf = parse_grid_shelf(grid, grid_title)
+            if shelf is .Some(s) { shelves.push(s) }
+            idx += 1
+        } else { scanning = false }
+    }
+    .Ok(CatalogMoodsGenresOutput { shelves: shelves })
+}
+
+// ---- Category response parser (NEW) -------------------------------------------------------------
+
+priv fn parse_catalog_category_response(body: Vec<u8>) -> Result<CatalogCategoryOutput, vehicoule.sdk.contract.PluginError> {
+    let root = decode_browse_response(body)?
+    let .Some(header) = obj_field(root, "header") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(mhr) = obj_field(header, "musicHeaderRenderer") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(title_cursor) = obj_field(mhr, "title") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let title = runs_text(title_cursor)
+    if title.is_empty() { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(section_list) = find_section_list(contents) else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let .Some(contents_arr) = obj_field(section_list, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
+    let shelves = Vec.new<CatalogShelf>()
+    let scanning = true
+    while scanning {
+        let next = contents_arr.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(section) {
+            let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else { continue }
+            let shelf = parse_carousel_shelf(carousel)
+            if shelf is .Some(s) { shelves.push(s) }
+        } else { scanning = false }
+    }
+    .Ok(CatalogCategoryOutput { title: title, shelves: shelves })
+}
+
+// ---- HTTP request building ---------------------------------------------------------------------
+
+priv fn build_browse_headers_json() -> str {
+    let ua_escaped = json_escape(SAFARI_UA)
+    "{\"Content-Type\":\"application/json\",\"Origin\":\"$MUSIC_ORIGIN\",\"X-Youtube-Client-Name\":\"$WEB_REMIX_CLIENT_ID\",\"X-Youtube-Client-Version\":\"$WEB_REMIX_VERSION\",\"User-Agent\":\"$ua_escaped\"}"
+}
+
+priv fn build_browse_body(browse_id: Option<str>, continuation: Option<str>, params: Option<str>, visitor_data: Option<str>, hl: str, gl: str) -> str {
+    let ctx = web_remix_context(visitor_data, hl, gl)
+    let out = std.text.with_capacity(256)
+    out.push("{\"context\":{\"client\":")
+    out.push(ctx)
+    out.push("}")
+    if browse_id is .Some(bid) {
+        out.push(",\"browseId\":\"")
+        out.push(json_escape(bid))
+        out.push("\"")
+    }
+    if continuation is .Some(cont) {
+        out.push(",\"continuation\":\"")
+        out.push(json_escape(cont))
+        out.push("\"")
+    }
+    if params is .Some(p) {
+        out.push(",\"params\":\"")
+        out.push(json_escape(p))
+        out.push("\"")
+    }
+    out.push("}")
+    out
+}
+
+priv fn innertube_browse(fetch: HttpReq -> HttpRes, browse_id: Option<str>, continuation: Option<str>, params: Option<str>, visitor_data: Option<str>, hl: str, gl: str, now_epoch_secs: Option<i64>) -> Result<Vec<u8>, vehicoule.sdk.contract.PluginError> {
+    let body_json = build_browse_body(browse_id, continuation, params, visitor_data, hl, gl)
+    let headers_json = build_browse_headers_json()
+    let req = HttpReq { url: BROWSE_URL, method: "POST", headers_json: headers_json, body: std.bytes.of_str(body_json) }
+    let res = fetch(req)
+    if res.status < 200 || res.status >= 300 {
+        let body_str = std.text.from_utf8_slice(res.body.view_of()) catch { std.Malformed { .. } => "" }
+        return .Err(map_ytm_http_error(res.status, res.headers_json, body_str, now_epoch_secs))
+    }
+    if res.body.len() > MAX_HTTP_RESPONSE_BYTES {
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 2 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
+    }
+    .Ok(res.body)
+}
+
+// ---- Input parsing -------------------------------------------------------------------------------
+
+priv fn parse_home_input(input_json: str) -> Result<(Option<str>, Option<str>), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let universe = str_field(cursor, "universe")
+    if universe is .Some(u) && u != "music" {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("org.vehicoule.ytm catalog supports universe 'music' only"))
+    }
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    let continuation = str_field(cursor, "continuation")
+    let cont = validate_continuation(continuation)?
+    .Ok((locale, cont))
+}
+
+priv fn parse_album_input(input_json: str) -> Result<(str, str, Option<str>), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    let .Some(raw_id) = str_field(cursor, "providerId") else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogAlbum providerId is required"))
+    }
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogAlbum providerId must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("providerId", id, MAX_ID_BYTES)?
+    if !all_id_chars(id) {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music album browse ID"))
+    }
+    if id.starts_with("MPRE") {
+        if id.len() < 6 {
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music album browse ID"))
+        }
+    } else if id.starts_with("OLAK5uy_") {
+        if id.len() <= 8 {
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music album browse ID"))
+        }
+    } else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music album browse ID"))
+    }
+    let browse_id = if id.starts_with("OLAK5uy_") {
+        let out = std.text.with_capacity(id.len() + 2)
+        out.push("VL")
+        out.push(id)
+        out
+    } else { id.clone() }
+    .Ok((id, browse_id, locale))
+}
+
+priv fn parse_artist_input(input_json: str) -> Result<(str, Option<str>), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    let .Some(raw_id) = str_field(cursor, "providerId") else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogArtist providerId is required"))
+    }
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogArtist providerId must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("providerId", id, MAX_ID_BYTES)?
+    if id.len() < 4 || !id.starts_with("UC") || !all_id_chars(id) {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music artist channel ID"))
+    }
+    .Ok((id, locale))
+}
+
+priv fn parse_playlist_input(input_json: str) -> Result<(str, str, Option<str>, Option<str>), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    let .Some(raw_id) = str_field(cursor, "providerId") else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogPlaylist providerId is required"))
+    }
+    let id = raw_id.trim()
+    if id.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogPlaylist providerId must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("providerId", id, MAX_ID_BYTES)?
+    if !all_id_chars(id) {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music playlist ID"))
+    }
+    let browse_id: str = ""
+    if id.starts_with("VL") && id.len() >= 3 {
+        browse_id = id.clone()
+    } else if id.len() >= 4 && (id.starts_with("PL") || id.starts_with("RDCLAK") || id.starts_with("RDAMPL")
+        || id.starts_with("RDAMVM") || id.starts_with("OLAK5uy_") || id.starts_with("UU")
+        || id.starts_with("LL") || id.starts_with("FL")) {
+        let prefixed = std.text.with_capacity(id.len() + 2)
+        prefixed.push("VL")
+        prefixed.push(id)
+        vehicoule.sdk.contract.check_len("providerId", prefixed, MAX_ID_BYTES)?
+        browse_id = prefixed
+    } else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube Music playlist ID"))
+    }
+    let continuation = str_field(cursor, "continuation")
+    let cont = validate_continuation(continuation)?
+    .Ok((id, browse_id, locale, cont))
+}
+
+priv fn parse_locale_only_input(input_json: str) -> Result<Option<str>, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    .Ok(locale)
+}
+
+priv fn parse_category_input(input_json: str) -> Result<(str, Option<str>), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let locale = str_field(cursor, "locale")
+    validate_optional_locale(locale)?
+    let .Some(raw_params) = str_field(cursor, "params") else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogCategory params is required"))
+    }
+    let params = raw_params.trim()
+    if params.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("catalogCategory params must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("params", params, MAX_CONTINUATION_BYTES)?
+    .Ok((params, locale))
+}
+
+// ---- Public handlers -------------------------------------------------------------------------------
+
+/// `catalogHome` (Contract 1.1+). Browse `FEmusic_home` or a continuation.
+pub fn handle_catalog_home(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (locale, continuation) = parse_home_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let is_continuation = continuation is .Some(_)
+    let body = if continuation is .Some(token) {
+        innertube_browse(fetch, .None, .Some(token), .None, visitor, hl, gl, now_epoch_secs)?
+    } else {
+        innertube_browse(fetch, .Some(HOME_BROWSE_ID), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    }
+    let output = parse_catalog_home_response(body, is_continuation)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogAlbum` (Contract 1.1+). Browse an album by provider ID.
+pub fn handle_catalog_album(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (provider_id, browse_id, locale) = parse_album_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let body = innertube_browse(fetch, .Some(browse_id), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    let output = parse_catalog_album_response(body, provider_id)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogArtist` (Contract 1.1+). Browse an artist by channel ID.
+pub fn handle_catalog_artist(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (provider_id, locale) = parse_artist_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let body = innertube_browse(fetch, .Some(provider_id.clone()), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    let output = parse_catalog_artist_response(body, provider_id)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogPlaylist` (Contract 1.1+). Browse a playlist by provider ID or continuation.
+pub fn handle_catalog_playlist(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (provider_id, browse_id, locale, continuation) = parse_playlist_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let is_continuation = continuation is .Some(_)
+    let body = if continuation is .Some(token) {
+        innertube_browse(fetch, .None, .Some(token), .None, visitor, hl, gl, now_epoch_secs)?
+    } else {
+        innertube_browse(fetch, .Some(browse_id), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    }
+    let output = parse_catalog_playlist_response(body, provider_id, is_continuation)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogExplore` (Wave 2C new). Browse `FEmusic_explore`.
+pub fn handle_catalog_explore(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let locale = parse_locale_only_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let body = innertube_browse(fetch, .Some(EXPLORE_BROWSE_ID), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    let output = parse_catalog_explore_response(body)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogMoodsGenres` (Wave 2C new). Browse `FEmusic_moods_and_genres`.
+pub fn handle_catalog_moods_genres(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let locale = parse_locale_only_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let body = innertube_browse(fetch, .Some(MOODS_GENRES_BROWSE_ID), .None, .None, visitor, hl, gl, now_epoch_secs)?
+    let output = parse_catalog_moods_genres_response(body)?
+    .Ok(std.json.encode(output))
+}
+
+/// `catalogCategory` (Wave 2C new). Browse `FEmusic_moods_and_genres_category`
+/// with required `params` from a navigation button's `clickCommand.browseEndpoint.params`.
+pub fn handle_catalog_category(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (params, locale) = parse_category_input(input_json)?
+    let (hl, gl) = resolve_hl_gl(locale)
+    let body = innertube_browse(fetch, .Some(MOODS_GENRES_BROWSE_ID), .None, .Some(params), visitor, hl, gl, now_epoch_secs)?
+    let output = parse_catalog_category_response(body)?
+    .Ok(std.json.encode(output))
+}

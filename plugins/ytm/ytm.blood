@@ -1,0 +1,231 @@
+namespace vehicoule.plugins.ytm
+
+// Blood port of org.vehicoule.ytm v0.4.1 (Contract 1.0/1.1/1.2), mirroring
+// vehicule-plugins/plugins/ytm/src/lib.rs on top of sdk/ and the Wave 2
+// modules (common.blood, search.blood, resolve.blood, catalog.blood,
+// candidates.blood, web_recovery.blood).
+//
+// Wire-version gates (EXPLORE-1.2.md §1):
+// - 1.0+: manifest, candidates, resolve, lyricsSearch, search, warmUp
+// - 1.1+: catalogHome, catalogAlbum, catalogArtist, catalogPlaylist
+//         (unsupported_format at 1.0)
+// - 1.2+: catalogExplore, catalogMoodsGenres, catalogCategory
+//         (unsupported_format at 1.0/1.1)
+//
+// Instance-scoped VisitorState (R2): Blood rejects top-level mutable `let`
+// ("a top-level value is a `const`"), so the production dispatcher cannot
+// hold a module-level VisitorState in Blood code. Instead, state.c provides
+// a C static buffer in wasm linear memory (.bss) that persists across
+// vehicoule_invoke calls on the same wasm instance — the exact equivalent of
+// the Rust reference's `static VISITOR_DATA: Mutex<Option<String>>`.
+// Unit tests thread VisitorState explicitly through the injectable-fetch
+// handlers and never touch the C static.
+//
+// Build: see build.sh (wasm32-unknown-unknown, BLOOD_CPU=-mno-simd128).
+
+// ---- Instance-scoped visitorData cache (C static via state.c) -----------------
+
+extern service YtmState {
+    fn visitor_len() -> u64 = "ytm_state_visitor_len"
+    fn visitor_read(i: u64) -> u32 = "ytm_state_visitor_read"
+    fn visitor_clear() = "ytm_state_visitor_clear"
+    fn visitor_write_byte(i: u64, byte: u32) = "ytm_state_visitor_write_byte"
+    fn visitor_set_len(len: u64) = "ytm_state_visitor_set_len"
+}
+
+/// Loads the instance-cached visitorData from the C static buffer.
+/// Returns `VisitorState { visitor_data: .None }` when nothing is cached or
+/// the cached bytes are not valid UTF-8 (defensive; the buffer only ever
+/// holds ASCII-graphic tokens written by this plugin).
+priv fn load_visitor_state() -> VisitorState needs { YtmState } {
+    let len = YtmState.visitor_len()
+    if len == 0 || len > MAX_VISITOR_DATA_BYTES {
+        return VisitorState { visitor_data: .None }
+    }
+    let bytes = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        bytes.push(YtmState.visitor_read(i).to_u8())
+    }
+    let s = std.text.from_utf8(bytes) catch { std.Malformed { .. } =>
+        return VisitorState { visitor_data: .None }
+    }
+    VisitorState { visitor_data: .Some(s) }
+}
+
+/// Saves the visitorData back to the C static buffer after a resolve/warmUp
+/// call that may have refreshed it (R2).
+priv fn save_visitor_state(visitor: VisitorState) needs { YtmState } {
+    match visitor.visitor_data {
+        .None => YtmState.visitor_clear()
+        .Some(s) => {
+            let bytes = std.bytes.of_str(s)
+            if bytes.len() > MAX_VISITOR_DATA_BYTES {
+                YtmState.visitor_clear()
+                return
+            }
+            YtmState.visitor_clear()
+            for i in 0..bytes.len() {
+                YtmState.visitor_write_byte(i, bytes[i].to_u32())
+            }
+            YtmState.visitor_set_len(bytes.len())
+        }
+    }
+}
+
+// ---- Constants -----------------------------------------------------------------
+
+/// Embedded manifest, mirroring vehicule-plugins/plugins/ytm/manifest.json
+/// extended per contract/EXPLORE-1.2.md §2.3 (wire 1.2: contractVersion
+/// "1.2", capabilities + "catalog-explore").
+priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.ytm\",\"name\":\"YouTube Music\",\"version\":\"0.4.1\",\"description\":\"YouTube Music catalog browsing, playback candidates, stream resolution (visionOS / android_vr), and lyric-line search.\",\"license\":\"MIT\",\"contractVersion\":\"1.2\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"candidates\",\"resolve-stream\",\"lyrics-search\",\"search\",\"catalog\",\"catalog-explore\"],\"httpAllowlist\":[\"*.youtube.com\",\"*.googlevideo.com\",\"lh3.googleusercontent.com\",\"yt3.googleusercontent.com\",\"yt3.ggpht.com\",\"*.ytimg.com\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
+
+/// Wire-version ceiling: dispatch_minor accepts 1.0 / 1.1 / 1.2.
+priv const MAX_MINOR: u64 = vehicoule.sdk.contract.CONTRACT_MINOR_1_2
+
+// ---- Production fetch (HttpReq -> HttpRes through the host) ----------------------
+
+/// Production fetch wrapper: dispatches on `HttpReq.method` — GET goes
+/// through `innertube_get` (for `/sw.js_data`), everything else through
+/// `innertube_post_json` (Innertube endpoints). The request body is always
+/// plugin-constructed JSON; a body that is not valid UTF-8 (which cannot
+/// happen for plugin-constructed payloads) maps to `HttpRes.status == 0`,
+/// which `map_ytm_http_error` turns into a typed `transient` / `HTTP_TRANSPORT`
+/// error — never a silent empty payload sent upstream.
+priv fn production_fetch(req: HttpReq) -> HttpRes needs { vehicoule.sdk.extism.Host } {
+    if req.method == "GET" {
+        innertube_get(req.url, req.headers_json)
+    } else {
+        let body_json = std.text.from_utf8(req.body) catch { std.Malformed { .. } =>
+            return HttpRes {
+                status: 0,
+                headers_json: "{}",
+                body: Vec.new<u8>(),
+            }
+        }
+        innertube_post_json(req.url, req.headers_json, body_json)
+    }
+}
+
+// ---- Dispatch ---------------------------------------------------------------------
+
+/// Method not available at the negotiated wire version.
+priv fn version_gated_error(version: str, method: str, min_minor: u64) -> str {
+    let min_ver = if min_minor >= 2 { "1.2" } else { "1.1" }
+    vehicoule.sdk.contract.err_envelope(
+        version,
+        vehicoule.sdk.contract.PluginError.unsupported(
+            "Method $method requires contractVersion $min_ver or newer",
+        ),
+    )
+}
+
+/// Pure request router with an injectable fetch. `mut visitor` carries the
+/// instance-cached visitorData; `resolve` and `warmUp` mutate it in place
+/// (R2 refresh-once) and the caller persists it back to the C static.
+/// Unit tests script `fetch` and inspect `visitor` after the call.
+priv fn route(req: vehicoule.sdk.contract.InvokeRequest, mut visitor: VisitorState, fetch: HttpReq -> HttpRes) -> str {
+    let version = req.version
+    let minor = vehicoule.sdk.contract.dispatch_minor(version) ?? 0
+    let method = req.method
+    let params = req.params_json
+
+    if method == "manifest" {
+        return vehicoule.sdk.contract.ok_envelope(version, MANIFEST_JSON)
+    }
+
+    // ---- Wire 1.0+ operations ----
+    if method == "candidates" {
+        match handle_candidates(params, visitor.visitor_data, .None, fetch) {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    } else if method == "resolve" {
+        match handle_resolve(params, mut visitor, .None, fetch) {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    } else if method == "lyricsSearch" {
+        match handle_lyrics_search(params, visitor.visitor_data, .None, fetch) {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    } else if method == "search" {
+        match handle_search(params, visitor.visitor_data, .None, fetch) {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    } else if method == "warmUp" {
+        match handle_warm_up(mut visitor, .None, fetch) {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    }
+    // ---- Wire 1.1+ operations (catalog entity detail) ----
+    else if method == "catalogHome" || method == "catalogAlbum"
+        || method == "catalogArtist" || method == "catalogPlaylist" {
+        if minor < vehicoule.sdk.contract.CONTRACT_MINOR_1_1 {
+            return version_gated_error(version, method, 1)
+        }
+        let result = if method == "catalogHome" {
+            handle_catalog_home(params, visitor.visitor_data, .None, fetch)
+        } else if method == "catalogAlbum" {
+            handle_catalog_album(params, visitor.visitor_data, .None, fetch)
+        } else if method == "catalogArtist" {
+            handle_catalog_artist(params, visitor.visitor_data, .None, fetch)
+        } else {
+            handle_catalog_playlist(params, visitor.visitor_data, .None, fetch)
+        }
+        match result {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    }
+    // ---- Wire 1.2+ operations (explore / moods / category) ----
+    else if method == "catalogExplore" || method == "catalogMoodsGenres"
+        || method == "catalogCategory" {
+        if minor < vehicoule.sdk.contract.CONTRACT_MINOR_1_2 {
+            return version_gated_error(version, method, 2)
+        }
+        let result = if method == "catalogExplore" {
+            handle_catalog_explore(params, visitor.visitor_data, .None, fetch)
+        } else if method == "catalogMoodsGenres" {
+            handle_catalog_moods_genres(params, visitor.visitor_data, .None, fetch)
+        } else {
+            handle_catalog_category(params, visitor.visitor_data, .None, fetch)
+        }
+        match result {
+            .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
+            .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
+        }
+    }
+    // ---- Unknown method ----
+    else {
+        vehicoule.sdk.contract.err_envelope(
+            version,
+            vehicoule.sdk.contract.PluginError.unsupported("Method is not supported by org.vehicoule.ytm"),
+        )
+    }
+}
+
+/// Full invoke pipeline with an injectable fetch and explicit visitor state
+/// (unit tests script both; production wires the C static + host HTTP).
+/// Returns the response envelope; `mut visitor` reflects any R2 refresh.
+priv fn invoke_bytes_with(raw_input: [u8], mut visitor: VisitorState, fetch: HttpReq -> HttpRes) -> str {
+    match vehicoule.sdk.contract.parse_invoke_request(raw_input, MAX_MINOR) {
+        .Ok(req) => route(req, mut visitor, fetch)
+        .Err(e) => vehicoule.sdk.contract.err_envelope(vehicoule.sdk.contract.FALLBACK_WIRE_VERSION, e)
+    }
+}
+
+// ---- Entry point ---------------------------------------------------------------------------------
+
+@export("vehicoule_invoke")
+pub fn invoke() -> i32 needs { vehicoule.sdk.extism.Host, YtmState } {
+    let input = vehicoule.sdk.extism.read_input()
+    let visitor = load_visitor_state()
+    let response = invoke_bytes_with(input.view_of(), mut visitor, { req => production_fetch(req) })
+    save_visitor_state(visitor)
+    let bytes = std.bytes.of_str(response)
+    vehicoule.sdk.extism.set_output(bytes.view_of())
+    0
+}

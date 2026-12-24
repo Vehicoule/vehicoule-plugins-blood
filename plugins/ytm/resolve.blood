@@ -1,0 +1,550 @@
+namespace vehicoule.plugins.ytm
+
+// Resolve module for the org.vehicoule.ytm Blood port (Wave 2B): the `resolve`
+// and `warmUp` operations, mirroring vehicule-plugins/plugins/ytm/src/lib.rs
+// (handle_resolve, handle_warm_up, resolve_with_ops, player_request,
+// parse_player_response) on top of common.blood.
+//
+// Intentional fixes vs the Rust reference (tracked as audit findings):
+// - R4 (strict fallback gating): with no `preferredClient`, VISIONOS is tried
+//   first and ANDROID_VR is attempted ONLY when the first attempt fails with
+//   `unavailable` or `no_match`. The Rust reference falls back on every error
+//   except `rate_limited`; the port never falls back on `transient`,
+//   `rate_limited`, `unsupported_format`, `offline`, `plugin_failure`, or
+//   malformed upstream responses, and never when `preferredClient` is pinned.
+// - R2 (visitorData refresh-once): a cached visitorData rejected with
+//   LOGIN_REQUIRED / HTTP_400 / HTTP_403 is forgotten, refreshed from
+//   /sw.js_data at most ONCE per resolve call (budget shared across the R4
+//   fallback attempts), and the player request is retried exactly once with
+//   the new token. A fresh (not-yet-cached) visitorData never triggers a
+//   refresh. Mirrors common.should_refresh_visitor.
+//
+// Deviations from the Rust reference (safe-direction, documented):
+// - Per-format field type errors skip that format instead of failing the
+//   whole player response; a response with no usable audio stream still
+//   yields `unavailable` / NO_DIRECT_STREAMS, never an empty ok.
+// - Stream URLs must start with `https://` (the Rust filter; CONTRACT.md
+//   declares Stream.url an HTTPS URL).
+// - `contentLength` is accepted as a numeric string (Rust OptU64Str) or a
+//   JSON number.
+// - A non-OK playability status that is absent/null/wrong-typed maps to
+//   transient / PLAYER_MALFORMED (Rust: PLAYER_DECODE for wrong types);
+//   both are `transient` with a vetted provider code.
+//
+// All private names carry the `resolve_` prefix: this namespace is shared
+// with the other Wave 2 modules (search.blood, candidates.blood,
+// catalog.blood, web_recovery.blood) and top-level names must not collide.
+
+// ---- Wire types (CONTRACT.md §5 resolve) ------------------------------------------
+
+/// One playable stream. Mirrors the Rust contract `Stream`; optional fields
+/// are omitted rather than emitted as explicit null (canonical JSON profile).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResolveStream {
+    pub url: str
+    pub mime: str
+    @std.Json(omit_empty: true)
+    pub codec: Option<str>
+    @std.Json(omit_empty: true)
+    pub bitrate: Option<u64>
+    @std.Json(omit_empty: true)
+    pub expires_at: Option<u64>
+    @std.Json(omit_empty: true)
+    pub content_length: Option<u64>
+    @std.Json(omit_empty: true)
+    pub itag: Option<u64>
+    @std.Json(omit_empty: true)
+    pub is_progressive: Option<bool>
+}
+
+/// The `resolve` result. Mirrors the Rust contract `ResolveOutput`;
+/// `client_used` is diagnostic only.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResolveOutput {
+    pub provider_id: str
+    pub streams: Vec<ResolveStream>
+    @std.Json(omit_empty: true)
+    pub client_used: Option<str>
+}
+
+// ---- Client choice -----------------------------------------------------------------
+
+/// The two Innertube player clients, mirroring the Rust `Client` enum.
+@derive(Copy)
+priv enum ResolveClient {
+    VisionOs
+    AndroidVr
+}
+
+/// Static per-client request facts (mirrors the Rust player_request match).
+priv struct ResolveClientSpec {
+    pub name: str
+    pub id: str
+    pub version: str
+    pub ua: str
+}
+
+priv fn resolve_client_spec(c: ResolveClient) -> ResolveClientSpec {
+    match c {
+        .VisionOs => ResolveClientSpec {
+            name: VISIONOS_CLIENT_NAME,
+            id: VISIONOS_CLIENT_ID,
+            version: VISIONOS_VERSION,
+            ua: SAFARI_UA,
+        }
+        .AndroidVr => ResolveClientSpec {
+            name: ANDROID_VR_CLIENT_NAME,
+            id: ANDROID_VR_CLIENT_ID,
+            version: ANDROID_VR_VERSION,
+            ua: ANDROID_VR_UA,
+        }
+    }
+}
+
+priv fn resolve_client_context(c: ResolveClient, visitor_data: str) -> str {
+    match c {
+        .VisionOs => visionos_context(visitor_data)
+        .AndroidVr => android_vr_context(visitor_data)
+    }
+}
+
+/// Parses a `preferredClient` value. The Rust `Client::parse` uppercases
+/// before matching, so acceptance is case-insensitive; `ascii_lower` gives
+/// the same acceptance set. Anything else is `unsupported_format`.
+priv fn resolve_parse_client(name: str) -> Result<ResolveClient, vehicoule.sdk.contract.PluginError> {
+    let lowered = ascii_lower(name)
+    if lowered == "visionos" { return .Ok(.VisionOs) }
+    if lowered == "android_vr" { return .Ok(.AndroidVr) }
+    .Err(vehicoule.sdk.contract.PluginError.unsupported("Unsupported preferredClient; expected VISIONOS or ANDROID_VR"))
+}
+
+// ---- Input parsing -------------------------------------------------------------------
+
+/// Parsed `resolve` params (mirrors the Rust contract `ResolveInput`).
+priv struct ResolveInput {
+    pub provider_id: str
+    pub preferred_client: Option<str>
+}
+
+priv fn resolve_invalid_params() -> vehicoule.sdk.contract.PluginError {
+    vehicoule.sdk.contract.PluginError.unsupported("Invalid resolve params")
+}
+
+/// YouTube video IDs: 11 chars of the URL-safe base64 alphabet (mirrors the
+/// Rust `is_video_id`). Named with the `resolve_` prefix because
+/// web_recovery.blood already exports an `is_video_id` in this namespace.
+priv fn resolve_is_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses the `resolve` params JSON object. Shape violations (missing,
+/// explicit-null, or wrong-typed `providerId`; wrong-typed `preferredClient`)
+/// are `unsupported_format`. An explicit-null `preferredClient` reads as
+/// absent (serde `Option` semantics). No network call happens before this
+/// validation and the handle_resolve checks complete.
+priv fn resolve_parse_input(input_json: str) -> Result<ResolveInput, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let root_kind = root.kind() catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+    if root_kind != .Object { return .Err(resolve_invalid_params()) }
+    // providerId: required and non-null (get_field semantics).
+    let provider_field = root.get_field("providerId") catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+    let .Some(pf) = provider_field else { return .Err(resolve_invalid_params()) }
+    let pf_kind = pf.kind() catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+    if pf_kind == .Null { return .Err(resolve_invalid_params()) }
+    let provider_id = pf.as_str() catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+    // preferredClient: optional; explicit null reads as absent.
+    let preferred: Option<str> = .None
+    let pref_field = root.get_field("preferredClient") catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+    if pref_field is .Some(ff) {
+        let ff_kind = ff.kind() catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+        if ff_kind != .Null {
+            let s = ff.as_str() catch { std.json.Bad { .. } => return .Err(resolve_invalid_params()) }
+            preferred = .Some(s)
+        }
+    }
+    .Ok(ResolveInput {
+        provider_id: provider_id,
+        preferred_client: preferred,
+    })
+}
+
+// ---- Error helpers ---------------------------------------------------------------------
+
+/// Malformed upstream payload: `transient` with a vetted provider code,
+/// never an empty ok (CONTRACT.md §4).
+priv fn resolve_malformed(code: str) -> vehicoule.sdk.contract.PluginError {
+    vehicoule.sdk.contract.PluginError.transient("Unexpected upstream response shape").with_provider_code(code.clone())
+}
+
+/// Vets a non-OK playability status as a provider code: at most 32 bytes of
+/// ASCII uppercase or `_` (mirrors the Rust reference); anything else becomes
+/// "UNKNOWN_STATUS". The upstream reason text is never echoed.
+priv fn resolve_status_code(status: str) -> str {
+    if status.len() > 32 { return "UNKNOWN_STATUS" }
+    for i in 0..status.len() {
+        let b = status.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || b == '_'
+        if !ok { return "UNKNOWN_STATUS" }
+    }
+    status.clone()
+}
+
+// ---- Visitor data (R2) ------------------------------------------------------------------
+
+/// Fetches `/sw.js_data`, extracts the visitorData token, and caches it into
+/// `visitor` (mirrors the Rust `get_visitor_data` fetch path). HTTP failures
+/// map through `map_ytm_http_error` (status 0 included); an unusable body is
+/// a typed `transient` (SW_JS_DATA_TOO_LARGE / SW_JS_DATA_PARSE /
+/// SW_JS_DATA_MISSING) and leaves the cache untouched.
+priv fn resolve_fetch_visitor_data(mut visitor: VisitorState, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let req = HttpReq {
+        url: SW_JS_DATA_URL,
+        method: "GET",
+        headers_json: "{\"User-Agent\":\"${SAFARI_UA}\"}",
+        body: Vec.new<u8>(),
+    }
+    let res = fetch(req)
+    if res.status < 200 || res.status >= 300 {
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
+    }
+    if res.body.len() > MAX_SW_JS_DATA_BYTES {
+        return .Err(resolve_malformed("SW_JS_DATA_TOO_LARGE"))
+    }
+    let body_str = std.text.from_utf8_slice(res.body.view_of()) catch {
+        std.Malformed { .. } => return .Err(resolve_malformed("SW_JS_DATA_PARSE"))
+    }
+    let token = extract_visitor_data_from_sw_js(body_str)
+    let .Some(vd) = token else { return .Err(resolve_malformed("SW_JS_DATA_MISSING")) }
+    visitor.visitor_data = .Some(vd.clone())
+    .Ok(vd)
+}
+
+// ---- Player request ----------------------------------------------------------------------
+
+/// One `/player` POST attempt with the given client and visitorData (mirrors
+/// the Rust `player_request`). Pure w.r.t. visitor state: the caller owns
+/// caching and the R2 refresh discipline. Non-2xx (including status 0)
+/// maps through `map_ytm_http_error`.
+priv fn resolve_player_attempt(video_id: str, client: ResolveClient, visitor_data: str, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<ResolveOutput, vehicoule.sdk.contract.PluginError> {
+    let spec = resolve_client_spec(client)
+    let context_json = resolve_client_context(client, visitor_data)
+    let body_json = "{\"videoId\":\"${json_escape(video_id)}\",\"racyCheckOk\":true,\"contentCheckOk\":true,\"context\":{\"client\":${context_json}}}"
+    // PLAYER_FIELD_MASK and the UA constants contain no JSON-special
+    // characters; visitorData is ASCII-graphic but may contain '"' or '\\',
+    // so it is escaped.
+    let headers_json = "{\"Content-Type\":\"application/json\",\"X-Youtube-Client-Name\":\"${spec.id}\",\"X-Youtube-Client-Version\":\"${spec.version}\",\"X-Goog-Visitor-Id\":\"${json_escape(visitor_data)}\",\"X-Goog-FieldMask\":\"${PLAYER_FIELD_MASK}\",\"User-Agent\":\"${spec.ua}\"}"
+    let req = HttpReq {
+        url: PLAYER_URL,
+        method: "POST",
+        headers_json: headers_json,
+        body: std.bytes.of_str(body_json),
+    }
+    let res = fetch(req)
+    if res.status < 200 || res.status >= 300 {
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
+    }
+    resolve_parse_player_response(res.body.view_of(), client, video_id)
+}
+
+// ---- Player response parsing ---------------------------------------------------------------
+
+/// Base MIME + codec pair split from a raw `mimeType` (mirrors the Rust
+/// `split_mime_and_codec`).
+priv struct ResolveMimeCodec {
+    pub mime: str
+    pub codec: Option<str>
+}
+
+/// Strips leading and trailing `"` characters (mirrors Rust's
+/// `trim_matches('"')` on the codecs value).
+priv fn resolve_trim_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '"' { start += 1 }
+    while end > start && s.byte(end - 1) == '"' { end -= 1 }
+    s[start..end]
+}
+
+/// Splits `audio/webm; codecs="opus"` into (`audio/webm`, `opus`). The last
+/// `codecs=` part wins; an empty value is dropped (mirrors the Rust
+/// `split_mime_and_codec`).
+priv fn resolve_split_mime_codec(raw: str) -> ResolveMimeCodec {
+    let parts = raw.split(";")
+    let mime = parts[0].trim()
+    let codec: Option<str> = .None
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts[i].trim()
+        if part.starts_with("codecs=") {
+            let val = part[7..].trim()
+            let cleaned = resolve_trim_quotes(val).trim()
+            if !cleaned.is_empty() {
+                codec = .Some(cleaned)
+            }
+        }
+        i += 1
+    }
+    ResolveMimeCodec {
+        mime: mime,
+        codec: codec,
+    }
+}
+
+/// Parses the `expire=` query parameter of a stream URL into Unix epoch
+/// milliseconds (mirrors the Rust `parse_expiry_ms`: split on '?' and '&',
+/// first expire= part wins, seconds * 1000 with overflow check).
+priv fn resolve_parse_expiry_ms(url: str) -> Option<u64> {
+    let replaced = url.replace("&", "?")
+    let parts = replaced.split("?")
+    for part in parts {
+        if part.starts_with("expire=") {
+            let val = part[7..]
+            let secs = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            if secs > std.u64.MAX / 1000 { return .None }
+            return .Some(secs * 1000)
+        }
+    }
+    .None
+}
+
+/// `contentLength` arrives as a numeric string in player responses (the Rust
+/// OptU64Str, at most 20 chars); a JSON number is also accepted leniently.
+/// Returns `.None` when absent, null, or unparseable.
+priv fn resolve_content_length(elem: std.json.Cursor) -> Option<u64> {
+    let .Some(fc) = obj_field(elem, "contentLength") else { return .None }
+    let kind = fc.kind() catch { std.json.Bad { .. } => return .None }
+    if kind == .Str {
+        let s = fc.as_str() catch { std.json.Bad { .. } => return .None }
+        if s.len() > 20 { return .None }
+        let v = std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(v)
+    }
+    if kind == .Number {
+        let n = fc.as_u64() catch { std.json.Bad { .. } => return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+/// Builds one `ResolveStream` from an adaptiveFormats entry, or `.None` when
+/// the entry is not a direct audio stream (mirrors the Rust
+/// `deserialize_audio_formats` filter): `audio/*` MIME under 128 bytes and a
+/// direct `https://` URL under MAX_URL_BYTES. Formats without a direct `url`
+/// (DRM/cipher-only) are skipped.
+priv fn resolve_format_stream(elem: std.json.Cursor) -> Option<ResolveStream> {
+    let .Some(mime_type) = str_field(elem, "mimeType") else { return .None }
+    if mime_type.len() > 128 { return .None }
+    if !mime_type.starts_with("audio/") { return .None }
+    let .Some(url) = str_field(elem, "url") else { return .None }
+    if url.len() > MAX_URL_BYTES { return .None }
+    if !url.starts_with("https://") { return .None }
+    let mc = resolve_split_mime_codec(mime_type)
+    let expires_at = resolve_parse_expiry_ms(url)
+    .Some(ResolveStream {
+        url: url.clone(),
+        mime: mc.mime,
+        codec: mc.codec,
+        bitrate: u64_field(elem, "bitrate"),
+        expires_at: expires_at,
+        content_length: resolve_content_length(elem),
+        itag: u64_field(elem, "itag"),
+        is_progressive: .Some(true),
+    })
+}
+
+/// Collects the direct audio streams from `streamingData.adaptiveFormats`,
+/// scanning at most 64 entries (mirrors the Rust bound). An absent
+/// streamingData/adaptiveFormats or a malformed array yields what was
+/// collected so far (possibly empty) — the caller maps empty to
+/// `unavailable` / NO_DIRECT_STREAMS, never an empty ok.
+priv fn resolve_collect_streams(root: std.json.Cursor) -> Vec<ResolveStream> {
+    let out = Vec.new<ResolveStream>()
+    let .Some(sd) = obj_field(root, "streamingData") else { return out }
+    let .Some(formats) = obj_field(sd, "adaptiveFormats") else { return out }
+    let seen: u64 = 0
+    let scanning = true
+    while scanning && seen < 64 {
+        let next = formats.next_elem() catch { std.json.Bad { .. } => return out }
+        if next is .Some(elem) {
+            seen += 1
+            match resolve_format_stream(elem) {
+                .Some(stream) => out.push(stream)
+                .None => {}
+            }
+        } else {
+            scanning = false
+        }
+    }
+    out
+}
+
+/// Parses one 2xx player response body (mirrors the Rust
+/// `parse_player_response`). Missing/malformed playability status is
+/// `transient` (PLAYER_DECODE / PLAYER_MALFORMED); a non-OK status maps to
+/// `unavailable` (or `no_match` for ERROR) with the vetted status as
+/// provider code; OK with no direct audio stream is `unavailable` /
+/// NO_DIRECT_STREAMS. Streams are sorted highest bitrate first, preferring
+/// audio/webm (Opus) on equal bitrate (mirrors the Rust sort).
+priv fn resolve_parse_player_response(body: [u8], client: ResolveClient, video_id: str) -> Result<ResolveOutput, vehicoule.sdk.contract.PluginError> {
+    let spec = resolve_client_spec(client)
+    if body.len() > MAX_PLAYER_RESPONSE_BYTES {
+        return .Err(resolve_malformed("PLAYER_TOO_LARGE"))
+    }
+    let root = std.json.Cursor.new(body)
+    let root_kind = root.kind() catch { std.json.Bad { .. } => return .Err(resolve_malformed("PLAYER_DECODE")) }
+    if root_kind != .Object {
+        return .Err(resolve_malformed("PLAYER_DECODE"))
+    }
+    let .Some(ps) = obj_field(root, "playabilityStatus") else {
+        return .Err(resolve_malformed("PLAYER_MALFORMED"))
+    }
+    let .Some(status) = str_field(ps, "status") else {
+        return .Err(resolve_malformed("PLAYER_MALFORMED"))
+    }
+    if status != "OK" {
+        // Upstream reason text is never echoed; the vetted status is the code.
+        let code = resolve_status_code(status)
+        let msg = "Track not playable via ${spec.name}"
+        if code == "ERROR" {
+            return .Err(vehicoule.sdk.contract.PluginError.no_match(msg).with_provider_code(code))
+        }
+        return .Err(vehicoule.sdk.contract.PluginError.unavailable(msg).with_provider_code(code))
+    }
+    let streams = resolve_collect_streams(root)
+    if streams.is_empty() {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.unavailable("No direct audio streams via ${spec.name}")
+                .with_provider_code("NO_DIRECT_STREAMS"),
+        )
+    }
+    // Highest bitrate first; prefer audio/webm (Opus) on equal bitrate.
+    streams.sort_by { a, b =>
+        let a_bitrate = a.bitrate ?? 0
+        let b_bitrate = b.bitrate ?? 0
+        if a_bitrate != b_bitrate {
+            if a_bitrate > b_bitrate { .Less } else { .Greater }
+        } else {
+            let a_webm = a.mime == "audio/webm"
+            let b_webm = b.mime == "audio/webm"
+            if a_webm == b_webm { .Equal } else if a_webm { .Less } else { .Greater }
+        }
+    }
+    .Ok(ResolveOutput {
+        provider_id: video_id.clone(),
+        streams: streams,
+        client_used: .Some(spec.name.clone()),
+    })
+}
+
+// ---- Client attempt with the R2 refresh-once rule -------------------------------------------
+
+/// One client attempt: acquire visitorData (cached or freshly fetched), call
+/// the player, and apply the R2 refresh-once rule.
+///
+/// R2: when the visitorData was already cached (`had_cached`) and the player
+/// rejects it with LOGIN_REQUIRED / HTTP_400 / HTTP_403 (gated by
+/// `should_refresh_visitor`), the cached token is forgotten, `/sw.js_data` is
+/// fetched exactly once, and the player request is retried exactly once with
+/// the new token. `refresh_budget` is shared across the R4 fallback attempts
+/// so a resolve call never refreshes twice. A fresh visitorData never
+/// triggers a refresh; a failed refresh leaves the cache forgotten (mirrors
+/// the Rust forget-then-fetch order).
+priv fn resolve_with_client(video_id: str, client: ResolveClient, mut visitor: VisitorState, mut refresh_budget: bool, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<ResolveOutput, vehicoule.sdk.contract.PluginError> {
+    let had_cached = false
+    let vd: str = ""
+    if visitor.visitor_data is .Some(cached_vd) {
+        had_cached = true
+        vd = cached_vd.clone()
+    } else {
+        vd = resolve_fetch_visitor_data(mut visitor, now_epoch_secs, fetch)?
+    }
+    let first = resolve_player_attempt(video_id, client, vd, now_epoch_secs, fetch)
+    match first {
+        .Ok(out) => .Ok(out)
+        .Err(e) => {
+            if refresh_budget && should_refresh_visitor(had_cached, e) {
+                refresh_budget = false
+                visitor.visitor_data = .None
+                let fresh = resolve_fetch_visitor_data(mut visitor, now_epoch_secs, fetch)?
+                resolve_player_attempt(video_id, client, fresh, now_epoch_secs, fetch)
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+// ---- Public operations (Wave 3A wiring) -------------------------------------------------------
+
+/// Handles a `resolve` invocation with an injectable fetch.
+///
+/// `input_json` is the raw `params` JSON object (`{providerId,
+/// preferredClient?}`). Returns the contract result JSON
+/// (`{providerId, streams, clientUsed?}`) on success — the caller (Wave 3A
+/// `ytm.blood`) wraps it with `ok_envelope` / `err_envelope`. `visitor`
+/// carries the instance-cached visitorData across invocations; the R2
+/// refresh updates it in place.
+///
+/// R4 (strict fallback gating): with no `preferredClient`, VISIONOS is tried
+/// first and ANDROID_VR is attempted ONLY when the first attempt fails with
+/// `unavailable` or `no_match` — never on `transient`, `rate_limited`,
+/// `unsupported_format`, `offline`, `plugin_failure`, or malformed
+/// responses. A pinned `preferredClient` attempts exactly one client.
+pub fn handle_resolve(input_json: str, mut visitor: VisitorState, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let input = resolve_parse_input(input_json)?
+    let vid = input.provider_id.trim()
+    if !resolve_is_video_id(vid) {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("providerId is not a YouTube video ID"))
+    }
+    let refresh_budget = true
+    // Validate the diagnostic override before any network call.
+    if input.preferred_client is .Some(preferred) {
+        let client = resolve_parse_client(preferred)?
+        let out = resolve_with_client(vid, client, mut visitor, mut refresh_budget, now_epoch_secs, fetch)?
+        return .Ok(std.json.encode(out))
+    }
+    // Default order: VISIONOS first; ANDROID_VR only on unavailable/no_match.
+    match resolve_with_client(vid, .VisionOs, mut visitor, mut refresh_budget, now_epoch_secs, fetch) {
+        .Ok(out) => .Ok(std.json.encode(out))
+        .Err(e) => {
+            if e.code == vehicoule.sdk.contract.ErrorCode.Unavailable || e.code == vehicoule.sdk.contract.ErrorCode.NoMatch {
+                match resolve_with_client(vid, .AndroidVr, mut visitor, mut refresh_budget, now_epoch_secs, fetch) {
+                    .Ok(out2) => .Ok(std.json.encode(out2))
+                    .Err(e2) => .Err(e2)
+                }
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+/// Handles a `warmUp` invocation: fetches `/sw.js_data` and caches the
+/// visitorData into `visitor` when not already cached (mirrors the Rust
+/// `handle_warm_up` -> `get_visitor_data`). Returns the contract result JSON
+/// `{"warmed":true,"cached":<bool>}` where `cached` reports whether the
+/// token was already present before this call. Fetch/extraction failures
+/// propagate as typed errors and leave the cache untouched.
+pub fn handle_warm_up(mut visitor: VisitorState, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    if visitor.visitor_data is .Some(_) {
+        return .Ok("{\"warmed\":true,\"cached\":true}")
+    }
+    resolve_fetch_visitor_data(mut visitor, now_epoch_secs, fetch)?
+    .Ok("{\"warmed\":true,\"cached\":false}")
+}

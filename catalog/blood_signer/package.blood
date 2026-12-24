@@ -1,0 +1,6 @@
+Package {
+    name: "vehicoule-catalog-signer"
+    toolchain: "0.0.22"
+    entry: "vehicoule.catalog.signer.main"
+    caps: [.Fs, .Env, .Stdio, .Random]
+}

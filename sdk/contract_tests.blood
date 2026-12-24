@@ -60,19 +60,66 @@ test "parse_imf_fixdate leap year and leap second" {
     assert leap_sec is .Some(ls) && mar01 is .Some(m) && ls > m
 }
 
-// ---- negotiate_version -------------------------------------------------------
+// ---- version constants -------------------------------------------------------
 
-test "negotiate accepts same major, minor up to max" {
-    assert vehicoule.sdk.contract.negotiate_version("1.0", 0) is .Ok(v) && v == "1.0"
-    assert vehicoule.sdk.contract.negotiate_version("1.0", 1) is .Ok(v) && v == "1.0"
-    assert vehicoule.sdk.contract.negotiate_version("1.1", 1) is .Ok(v) && v == "1.1"
+test "contract version constants" {
+    assert vehicoule.sdk.contract.CONTRACT_VERSION_1_0 == "1.0"
+    assert vehicoule.sdk.contract.CONTRACT_VERSION_1_1 == "1.1"
+    assert vehicoule.sdk.contract.CONTRACT_VERSION_1_2 == "1.2"
+    assert vehicoule.sdk.contract.CONTRACT_MINOR_1_0 == 0
+    assert vehicoule.sdk.contract.CONTRACT_MINOR_1_1 == 1
+    assert vehicoule.sdk.contract.CONTRACT_MINOR_1_2 == 2
+    assert vehicoule.sdk.contract.FALLBACK_WIRE_VERSION == "1.0"
+    assert vehicoule.sdk.contract.CONTRACT_MAJOR == 1
 }
 
-test "negotiate rejects bad versions" {
-    for bad in ["1.2", "2.0", "0.9", "1", "1.", ".0", "01.0", "1.00", "1.0.0", "1.x", "", "1.-0"] {
-        assert vehicoule.sdk.contract.negotiate_version(bad, 1) is .Err(_)
+// ---- negotiate_version -------------------------------------------------------
+
+test "negotiate max_minor 0 accepts only 1.0" {
+    assert vehicoule.sdk.contract.negotiate_version("1.0", vehicoule.sdk.contract.CONTRACT_MINOR_1_0) is .Ok(v) && v == "1.0"
+    for bad in ["1.1", "1.2", "2.0", "1.00", "1"] {
+        assert vehicoule.sdk.contract.negotiate_version(bad, vehicoule.sdk.contract.CONTRACT_MINOR_1_0) is .Err(_)
     }
-    assert vehicoule.sdk.contract.negotiate_version("1.1", 0) is .Err(_)
+}
+
+test "negotiate max_minor 1 accepts 1.0 and 1.1" {
+    assert vehicoule.sdk.contract.negotiate_version("1.0", vehicoule.sdk.contract.CONTRACT_MINOR_1_1) is .Ok(v) && v == "1.0"
+    assert vehicoule.sdk.contract.negotiate_version("1.1", vehicoule.sdk.contract.CONTRACT_MINOR_1_1) is .Ok(v) && v == "1.1"
+    for bad in ["1.2", "1.3", "2.0", "1.00", "1"] {
+        assert vehicoule.sdk.contract.negotiate_version(bad, vehicoule.sdk.contract.CONTRACT_MINOR_1_1) is .Err(_)
+    }
+}
+
+test "negotiate max_minor 2 accepts 1.0, 1.1, and 1.2" {
+    assert vehicoule.sdk.contract.negotiate_version("1.0", vehicoule.sdk.contract.CONTRACT_MINOR_1_2) is .Ok(v) && v == "1.0"
+    assert vehicoule.sdk.contract.negotiate_version("1.1", vehicoule.sdk.contract.CONTRACT_MINOR_1_2) is .Ok(v) && v == "1.1"
+    assert vehicoule.sdk.contract.negotiate_version("1.2", vehicoule.sdk.contract.CONTRACT_MINOR_1_2) is .Ok(v) && v == "1.2"
+    for bad in ["1.3", "2.0", "1.00", "1"] {
+        assert vehicoule.sdk.contract.negotiate_version(bad, vehicoule.sdk.contract.CONTRACT_MINOR_1_2) is .Err(_)
+    }
+}
+
+test "negotiate rejects malformed versions at every max_minor" {
+    for bad in ["2.0", "0.9", "1", "1.", ".0", "01.0", "1.00", "1.0.0", "1.x", "", "1.-0"] {
+        for ceil in [0u64, 1, 2] {
+            assert vehicoule.sdk.contract.negotiate_version(bad, ceil) is .Err(_)
+        }
+    }
+}
+
+// ---- dispatch_minor ----------------------------------------------------------
+
+test "dispatch_minor extracts minor from canonical versions" {
+    assert vehicoule.sdk.contract.dispatch_minor("1.0") == .Some(0)
+    assert vehicoule.sdk.contract.dispatch_minor("1.1") == .Some(1)
+    assert vehicoule.sdk.contract.dispatch_minor("1.2") == .Some(2)
+    assert vehicoule.sdk.contract.dispatch_minor("1.2") == .Some(vehicoule.sdk.contract.CONTRACT_MINOR_1_2)
+}
+
+test "dispatch_minor rejects non-canonical and wrong-major versions" {
+    for bad in ["2.0", "0.9", "1", "1.", ".0", "01.0", "1.00", "1.0.0", "1.x", "", "1.-0"] {
+        assert vehicoule.sdk.contract.dispatch_minor(bad) == .None
+    }
 }
 
 // ---- parse_invoke_request ----------------------------------------------------
@@ -98,6 +145,18 @@ test "parse_invoke_request rejects non-object params" {
 test "parse_invoke_request rejects malformed JSON" {
     let input = std.bytes.of_str("not json at all")
     assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), 1) is .Err(_)
+}
+
+test "parse_invoke_request accepts 1.2 at max_minor 2" {
+    let input = std.bytes.of_str("{\"contractVersion\":\"1.2\",\"method\":\"catalogExplore\",\"params\":{}}")
+    let result = vehicoule.sdk.contract.parse_invoke_request(input.view_of(), vehicoule.sdk.contract.CONTRACT_MINOR_1_2)
+    assert result is .Ok(req) && req.version == "1.2" && req.method == "catalogExplore" && req.params_json == "{}"
+}
+
+test "parse_invoke_request rejects 1.2 at max_minor 0 and 1" {
+    let input = std.bytes.of_str("{\"contractVersion\":\"1.2\",\"method\":\"manifest\",\"params\":{}}")
+    assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), vehicoule.sdk.contract.CONTRACT_MINOR_1_0) is .Err(e) && e.code == .UnsupportedFormat
+    assert vehicoule.sdk.contract.parse_invoke_request(input.view_of(), vehicoule.sdk.contract.CONTRACT_MINOR_1_1) is .Err(e) && e.code == .UnsupportedFormat
 }
 
 // ---- ErrorCode wire strings --------------------------------------------------

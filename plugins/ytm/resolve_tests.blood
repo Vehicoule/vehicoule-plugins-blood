@@ -1,0 +1,952 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/resolve.blood. Run with: blood test plugins/ytm/resolve_tests.blood
+//
+// Same namespace as resolve.blood so the priv helpers stay testable without
+// widening the package API (mirrors the Rust inline #[cfg(test)] module).
+// All helper names carry the `resolve_test_` prefix and all test names carry
+// the "resolve " prefix: this namespace is shared with the other Wave 2
+// modules and top-level names must not collide.
+//
+// Coverage:
+// - Input validation (bad/missing/null providerId, bad preferredClient) happens
+//   before any network call; providerId is trimmed; preferredClient is
+//   case-insensitive.
+// - R4 strict fallback gating: VISIONOS unavailable/no_match falls back to
+//   ANDROID_VR (2 player calls); rate_limited/transient/unsupported_format/
+//   malformed never fall back (1 player call); a pinned preferredClient never
+//   falls back.
+// - R2 visitorData refresh-once: the ytm-resolve-login-required-refresh.json
+//   sequence verbatim (warmup VD1 -> LOGIN_REQUIRED -> exactly one sw.js_data
+//   refresh VD2 -> one retry with VD2 -> ok; exact request count and VD tokens
+//   verified); a second LOGIN_REQUIRED stops (no second refresh); a fresh
+//   instance never refreshes; an invalid refreshed token errors without retry;
+//   HTTP_403 also refreshes once.
+// - ytm-resolve-unplayable.json verbatim (pinned VISIONOS -> unavailable /
+//   UNPLAYABLE, 2 requests total, upstream reason never echoed).
+// - Format selection: audio-only ranking by bitrate with webm preference on
+//   ties, skipping video-only / cipher-only (no url) / non-https formats.
+// - Error mapping: malformed 200 JSON -> transient (PLAYER_DECODE /
+//   PLAYER_MALFORMED), 429 + Retry-After -> rate_limited + retry_after_ms,
+//   status 0 -> transient HTTP_TRANSPORT, over MAX_PLAYER_RESPONSE_BYTES ->
+//   transient PLAYER_TOO_LARGE, OK without audio streams -> unavailable /
+//   NO_DIRECT_STREAMS.
+// - warmUp: caches visitorData, reports the cached flag, makes no request when
+//   already cached, propagates sw.js_data failures.
+
+// ---- Helpers -------------------------------------------------------------------------
+
+priv const RESOLVE_TEST_VD1: str = "CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D"
+priv const RESOLVE_TEST_VD2: str = "CgtGUkVTSF9WSVNJVE9SX0Qy%3D%3D"
+priv const RESOLVE_TEST_INPUT_PINNED_VISIONOS: str = "{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":\"VISIONOS\"}"
+priv const RESOLVE_TEST_INPUT_PINNED_ANDROID_VR: str = "{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":\"ANDROID_VR\"}"
+priv const RESOLVE_TEST_INPUT_DEFAULT: str = "{\"providerId\":\"BSTsnWoslP4\"}"
+priv const RESOLVE_TEST_PLAYER_URL: str = "POST https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+priv const RESOLVE_TEST_SW_JS_URL: str = "GET https://www.youtube.com/sw.js_data"
+
+priv fn resolve_test_res(status: u64, headers_json: str, body: str) -> HttpRes {
+    HttpRes {
+        status: status,
+        headers_json: headers_json.clone(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+/// The /sw.js_data body carrying `token` at [0][2][0][0][13], verbatim shape
+/// from conformance/fixtures/errors/ytm-resolve-unplayable.json and
+/// ytm-resolve-login-required-refresh.json.
+priv fn resolve_test_sw_js_body(token: str) -> str {
+    ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"192.0.2.1\",null,null,null,null,null,null,null,\"Apple\",\"\",\"${token}\",\"Mozilla/5.0 (scrubbed)\"]]]]]"
+}
+
+priv fn resolve_test_sw_js_res(token: str) -> HttpRes {
+    resolve_test_res(200, "{\"content-type\":\"application/json; charset=utf-8\"}", resolve_test_sw_js_body(token))
+}
+
+/// The OK player body from ytm-resolve-login-required-refresh.json (verbatim):
+/// one audio/webm itag 251 stream, expire=1795515769.
+priv fn resolve_test_player_ok_body() -> str {
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm\",\"bitrate\":148439,\"contentLength\":\"5954015\"}]},\"videoDetails\":{\"videoId\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\",\"author\":\"Queen\"}}"
+}
+
+priv fn resolve_test_player_status_body(status: str) -> str {
+    "{\"playabilityStatus\":{\"status\":\"${status}\",\"reason\":\"scrubbed\"}}"
+}
+
+/// The request body of one recorded call as a string (empty for GETs).
+priv fn resolve_test_body_of(req: HttpReq) -> str {
+    std.text.from_utf8_lossy(req.body.view_of())
+}
+
+// ---- Input validation ------------------------------------------------------------------
+
+test "resolve input validation rejects bad params before any network call" {
+    let inputs = [
+        "{}",
+        "{\"providerId\":null}",
+        "{\"providerId\":123}",
+        "{\"providerId\":\"short\"}",
+        "{\"providerId\":\"BSTsnWoslP!\"}",
+        "{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":\"WEB\"}",
+        "{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":42}",
+        "not json",
+    ]
+    for input in inputs {
+        let calls = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let result = handle_resolve(input, mut visitor, .None, { req =>
+            calls.push("${req.method} ${req.url}")
+            resolve_test_res(200, "{}", resolve_test_player_ok_body())
+        })
+        assert calls.len() == 0
+        match result {
+            .Ok(_) => {
+                assert false
+            }
+            .Err(e) => {
+                assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+            }
+        }
+    }
+}
+
+test "resolve trims providerId and accepts a case-insensitive preferredClient" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve("{\"providerId\":\"  BSTsnWoslP4  \",\"preferredClient\":\"visionos\"}", mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        resolve_test_res(200, "{}", resolve_test_player_ok_body())
+    })
+    assert calls.len() == 1
+    assert bodies[0].contains("\"videoId\":\"BSTsnWoslP4\"")
+    assert bodies[0].contains("\"clientName\":\"VISIONOS\"")
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+            assert json.contains("\"clientUsed\":\"VISIONOS\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+// ---- R4 strict fallback gating -----------------------------------------------------------
+
+test "resolve R4 VISIONOS unavailable falls back to ANDROID_VR (2 player calls)" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        let body_str = resolve_test_body_of(req)
+        bodies.push(body_str.clone())
+        if body_str.contains("\"clientName\":\"VISIONOS\"") {
+            resolve_test_res(200, "{}", resolve_test_player_status_body("UNPLAYABLE"))
+        } else {
+            resolve_test_res(200, "{}", resolve_test_player_ok_body())
+        }
+    })
+    assert calls.len() == 2
+    assert calls[0] == RESOLVE_TEST_PLAYER_URL
+    assert calls[1] == RESOLVE_TEST_PLAYER_URL
+    assert bodies[0].contains("\"clientName\":\"VISIONOS\"")
+    assert bodies[1].contains("\"clientName\":\"ANDROID_VR\"")
+    // The fallback reuses the same cached visitorData.
+    assert bodies[1].contains(RESOLVE_TEST_VD1)
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+            assert json.contains("\"clientUsed\":\"ANDROID_VR\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve R4 VISIONOS no_match (ERROR status) falls back to ANDROID_VR" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        let body_str = resolve_test_body_of(req)
+        bodies.push(body_str.clone())
+        if body_str.contains("\"clientName\":\"VISIONOS\"") {
+            resolve_test_res(200, "{}", resolve_test_player_status_body("ERROR"))
+        } else {
+            resolve_test_res(200, "{}", resolve_test_player_ok_body())
+        }
+    })
+    assert calls.len() == 2
+    assert bodies[0].contains("\"clientName\":\"VISIONOS\"")
+    assert bodies[1].contains("\"clientName\":\"ANDROID_VR\"")
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"clientUsed\":\"ANDROID_VR\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve R4 VISIONOS rate_limited does NOT fall back (1 player call)" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(429, "{\"retry-after\":\"12\"}", "{\"error\":\"scrubbed\"}")
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.RateLimited
+            assert e.provider_code == .Some("HTTP_429")
+            assert e.retry_after_ms == .Some(12_000)
+        }
+    }
+}
+
+test "resolve R4 VISIONOS transient (HTTP 503) does NOT fall back (1 player call)" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(503, "{}", "{\"error\":\"scrubbed\"}")
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("HTTP_503")
+        }
+    }
+}
+
+test "resolve R4 malformed 200 player JSON is transient PLAYER_DECODE, no fallback" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", "this is not json")
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("PLAYER_DECODE")
+        }
+    }
+}
+
+test "resolve R4 player JSON without playabilityStatus is transient PLAYER_MALFORMED, no fallback" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", "{\"foo\":1}")
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("PLAYER_MALFORMED")
+        }
+    }
+}
+
+test "resolve R4 VISIONOS unsupported_format (HTTP 400, fresh visitor) does NOT fall back" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+        } else {
+            player_calls += 1
+            resolve_test_res(400, "{}", "{\"error\":\"scrubbed\"}")
+        }
+    })
+    // One fresh sw.js_data fetch + exactly one VISIONOS player call; the
+    // fresh (not-yet-cached) visitorData never triggers the R2 refresh and
+    // unsupported_format never triggers the R4 fallback.
+    assert calls.len() == 2
+    assert sw_calls == 1
+    assert player_calls == 1
+    assert calls[0] == RESOLVE_TEST_SW_JS_URL
+    assert calls[1] == RESOLVE_TEST_PLAYER_URL
+    assert bodies[1].contains("\"clientName\":\"VISIONOS\"")
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+            assert e.provider_code == .Some("HTTP_400")
+        }
+    }
+}
+
+test "resolve R2+R4 cached visitor HTTP 400: one refresh and retry, still no fallback" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD2)
+        } else {
+            player_calls += 1
+            resolve_test_res(400, "{}", "{\"error\":\"scrubbed\"}")
+        }
+    })
+    // player (VD1) -> 400 -> one sw.js_data refresh (VD2) -> one retry (VD2)
+    // -> 400 again: unsupported_format, no second refresh, no ANDROID_VR.
+    assert calls.len() == 3
+    assert sw_calls == 1
+    assert player_calls == 2
+    assert bodies[0].contains(RESOLVE_TEST_VD1)
+    assert bodies[0].contains("\"clientName\":\"VISIONOS\"")
+    assert calls[1] == RESOLVE_TEST_SW_JS_URL
+    assert bodies[2].contains(RESOLVE_TEST_VD2)
+    assert bodies[2].contains("\"clientName\":\"VISIONOS\"")
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+            assert e.provider_code == .Some("HTTP_400")
+        }
+    }
+}
+
+test "resolve R4 pinned preferredClient never falls back (ytm-resolve-unplayable fixture verbatim)" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let hdrs = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        hdrs.push(req.headers_json.clone())
+        if req.url == SW_JS_DATA_URL {
+            resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+        } else {
+            resolve_test_res(200, "{\"content-type\":\"application/json; charset=UTF-8\"}", "{\"playabilityStatus\":{\"status\":\"UNPLAYABLE\",\"reason\":\"This video is not available\"}}")
+        }
+    })
+    // Fixture httpRequestCount: 2 (one sw.js_data fetch on the fresh instance,
+    // one pinned VISIONOS player call).
+    assert calls.len() == 2
+    assert calls[0] == RESOLVE_TEST_SW_JS_URL
+    assert calls[1] == RESOLVE_TEST_PLAYER_URL
+    assert bodies[1].contains("\"videoId\":\"BSTsnWoslP4\"")
+    assert bodies[1].contains("\"clientName\":\"VISIONOS\"")
+    assert bodies[1].contains(RESOLVE_TEST_VD1)
+    assert bodies[1].contains("\"racyCheckOk\":true")
+    assert bodies[1].contains("\"contentCheckOk\":true")
+    assert hdrs[1].contains("\"X-Youtube-Client-Name\":\"101\"")
+    assert hdrs[1].contains("\"X-Youtube-Client-Version\":\"1.02\"")
+    let visitor_header = "\"X-Goog-Visitor-Id\":\"${RESOLVE_TEST_VD1}\""
+    assert hdrs[1].contains(visitor_header)
+    assert hdrs[1].contains("\"X-Goog-FieldMask\":\"${PLAYER_FIELD_MASK}\"")
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+            assert e.provider_code == .Some("UNPLAYABLE")
+            assert e.retry_after_ms is .None
+            // The upstream reason text is never echoed.
+            assert !e.message.contains("This video is not available")
+        }
+    }
+}
+
+test "resolve R4 pinned ANDROID_VR attempts a single ANDROID_VR call" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let hdrs = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_ANDROID_VR, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        hdrs.push(req.headers_json.clone())
+        resolve_test_res(200, "{}", resolve_test_player_ok_body())
+    })
+    assert calls.len() == 1
+    assert bodies[0].contains("\"clientName\":\"ANDROID_VR\"")
+    assert hdrs[0].contains("\"X-Youtube-Client-Name\":\"28\"")
+    assert hdrs[0].contains("\"X-Youtube-Client-Version\":\"1.65.10\"")
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"clientUsed\":\"ANDROID_VR\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve default order succeeds on VISIONOS without any fallback" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        if req.url == SW_JS_DATA_URL {
+            resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+        } else {
+            resolve_test_res(200, "{}", resolve_test_player_ok_body())
+        }
+    })
+    assert calls.len() == 2
+    assert calls[0] == RESOLVE_TEST_SW_JS_URL
+    assert calls[1] == RESOLVE_TEST_PLAYER_URL
+    assert bodies[1].contains("\"clientName\":\"VISIONOS\"")
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD1)
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"clientUsed\":\"VISIONOS\"")
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+// ---- R2 visitorData refresh-once -----------------------------------------------------------
+
+test "resolve R2 login-required refresh sequence (ytm-resolve-login-required-refresh fixture verbatim)" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let hdrs = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .None }
+    // Warmup on the same instance: fetches sw.js_data and caches VD1.
+    let warm = handle_warm_up(mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        hdrs.push(req.headers_json.clone())
+        sw_calls += 1
+        resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+    })
+    match warm {
+        .Ok(json) => {
+            assert json.contains("\"warmed\":true")
+            assert json.contains("\"cached\":false")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    assert calls.len() == 1
+    assert calls[0] == RESOLVE_TEST_SW_JS_URL
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD1)
+    // The invocation under test: player with cached VD1 -> LOGIN_REQUIRED ->
+    // exactly one sw.js_data refresh yielding VD2 -> one retry with VD2 -> ok.
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        hdrs.push(req.headers_json.clone())
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD2)
+        } else {
+            player_calls += 1
+            if player_calls == 1 {
+                resolve_test_res(200, "{\"content-type\":\"application/json; charset=UTF-8\"}", "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}")
+            } else {
+                resolve_test_res(200, "{\"content-type\":\"application/json; charset=UTF-8\"}", resolve_test_player_ok_body())
+            }
+        }
+    })
+    // 3 requests during resolve (4 total including warmup); never a second
+    // refresh (sw_calls stays 2: one warmup + one refresh).
+    assert calls.len() == 4
+    assert sw_calls == 2
+    assert player_calls == 2
+    assert calls[1] == RESOLVE_TEST_PLAYER_URL
+    assert calls[2] == RESOLVE_TEST_SW_JS_URL
+    assert calls[3] == RESOLVE_TEST_PLAYER_URL
+    // VD tokens: first player call carries VD1, the retry carries VD2 only.
+    assert bodies[1].contains(RESOLVE_TEST_VD1)
+    assert bodies[1].contains("\"clientName\":\"VISIONOS\"")
+    assert bodies[3].contains(RESOLVE_TEST_VD2)
+    assert !bodies[3].contains(RESOLVE_TEST_VD1)
+    assert bodies[3].contains("\"clientName\":\"VISIONOS\"")
+    assert hdrs[1].contains(RESOLVE_TEST_VD1)
+    assert hdrs[3].contains(RESOLVE_TEST_VD2)
+    // The refreshed token is cached for the next invocation.
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD2)
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+            assert json.contains("\"clientUsed\":\"VISIONOS\"")
+            assert json.contains("\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\"")
+            assert json.contains("\"mime\":\"audio/webm\"")
+            assert json.contains("\"bitrate\":148439")
+            assert json.contains("\"expiresAt\":1795515769000")
+            assert json.contains("\"contentLength\":5954015")
+            assert json.contains("\"itag\":251")
+            assert json.contains("\"isProgressive\":true")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve R2 second LOGIN_REQUIRED stops: no second refresh, no second retry" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD2)
+        } else {
+            player_calls += 1
+            resolve_test_res(200, "{}", "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}")
+        }
+    })
+    // player (VD1) -> LOGIN_REQUIRED -> one refresh (VD2) -> retry (VD2) ->
+    // LOGIN_REQUIRED again: error out, never a second refresh.
+    assert calls.len() == 3
+    assert sw_calls == 1
+    assert player_calls == 2
+    assert bodies[2].contains(RESOLVE_TEST_VD2)
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD2)
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+            assert e.provider_code == .Some("LOGIN_REQUIRED")
+        }
+    }
+}
+
+test "resolve R2 fresh instance LOGIN_REQUIRED does not refresh" {
+    let calls = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+        } else {
+            player_calls += 1
+            resolve_test_res(200, "{}", "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"scrubbed\"}}")
+        }
+    })
+    // Fresh visitorData (fetched by this call) never triggers a refresh.
+    assert calls.len() == 2
+    assert sw_calls == 1
+    assert player_calls == 1
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD1)
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+            assert e.provider_code == .Some("LOGIN_REQUIRED")
+        }
+    }
+}
+
+test "resolve R2 refresh rejects an invalid token: error, no retry, cache forgotten" {
+    let calls = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            // A token containing a space is not ASCII-graphic: rejected.
+            resolve_test_sw_js_res("bad token")
+        } else {
+            player_calls += 1
+            resolve_test_res(200, "{}", "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"scrubbed\"}}")
+        }
+    })
+    assert calls.len() == 2
+    assert sw_calls == 1
+    assert player_calls == 1
+    assert visitor.visitor_data is .None
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("SW_JS_DATA_MISSING")
+        }
+    }
+}
+
+test "resolve R2 HTTP_403 with cached visitor refreshes once and retries" {
+    let calls = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let sw_calls: u64 = 0
+    let player_calls: u64 = 0
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        bodies.push(resolve_test_body_of(req))
+        if req.url == SW_JS_DATA_URL {
+            sw_calls += 1
+            resolve_test_sw_js_res(RESOLVE_TEST_VD2)
+        } else {
+            player_calls += 1
+            if player_calls == 1 {
+                resolve_test_res(403, "{}", "{\"error\":\"scrubbed\"}")
+            } else {
+                resolve_test_res(200, "{}", resolve_test_player_ok_body())
+            }
+        }
+    })
+    assert calls.len() == 3
+    assert sw_calls == 1
+    assert player_calls == 2
+    assert bodies[2].contains(RESOLVE_TEST_VD2)
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD2)
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+// ---- Format selection ------------------------------------------------------------------------
+
+test "resolve format selection ranks audio streams and skips video/cipher/http formats" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let mixed_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":137,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=137&scrubbed=1\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.640020\\\"\",\"bitrate\":134296,\"contentLength\":\"3919006\"},{\"itag\":140,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=140&scrubbed=1\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":131199,\"contentLength\":\"5736965\"},{\"itag\":999,\"signatureCipher\":\"scrubbed\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":999999},{\"itag\":249,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=249&scrubbed=1\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":57548,\"contentLength\":\"2302690\"},{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":148439,\"contentLength\":\"5954015\"},{\"itag\":139,\"url\":\"http://insecure.example.com/x\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.5\\\"\",\"bitrate\":50588,\"contentLength\":\"2163159\"},{\"itag\":250,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=250&scrubbed=1\",\"mimeType\":\"audio/webm\",\"bitrate\":76463,\"contentLength\":\"3046890\"},{\"itag\":138,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=138&scrubbed=1\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.5\\\"\",\"bitrate\":50588,\"contentLength\":\"2163159\"}]}}"
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", mixed_body)
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(json) => {
+            assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+            assert json.contains("\"clientUsed\":\"VISIONOS\"")
+            let bytes = std.bytes.of_str(json)
+            let root = std.json.Cursor.new(bytes.view_of())
+            match obj_field(root, "streams") {
+                .Some(streams) => {
+                    // Video-only (137), cipher-only (999, no url) and the
+                    // http:// format (139) are skipped; the rest is sorted by
+                    // bitrate descending: 251, 140, 250, 249, 138.
+                    let expected_itags: [u64; 5] = [251, 140, 250, 249, 138]
+                    assert arr_at(streams, 5) is .None
+                    let i: u64 = 0
+                    while i < 5 {
+                        match arr_at(streams, i) {
+                            .Some(s) => {
+                                assert u64_field(s, "itag") == .Some(expected_itags[i])
+                            }
+                            .None => {
+                                assert false
+                            }
+                        }
+                        i += 1
+                    }
+                    match arr_at(streams, 0) {
+                        .Some(s0) => {
+                            assert str_field(s0, "url") == .Some("https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1")
+                            assert str_field(s0, "mime") == .Some("audio/webm")
+                            assert str_field(s0, "codec") == .Some("opus")
+                            assert u64_field(s0, "bitrate") == .Some(148439)
+                            assert u64_field(s0, "expiresAt") == .Some(1795515769000)
+                            assert u64_field(s0, "contentLength") == .Some(5954015)
+                            assert u64_field(s0, "itag") == .Some(251)
+                            match obj_field(s0, "isProgressive") {
+                                .Some(p) => {
+                                    let b = p.as_bool() catch { std.json.Bad { .. } => false }
+                                    assert b
+                                }
+                                .None => {
+                                    assert false
+                                }
+                            }
+                        }
+                        .None => {
+                            assert false
+                        }
+                    }
+                    match arr_at(streams, 1) {
+                        .Some(s1) => {
+                            assert str_field(s1, "mime") == .Some("audio/mp4")
+                            assert str_field(s1, "codec") == .Some("mp4a.40.2")
+                            assert u64_field(s1, "bitrate") == .Some(131199)
+                        }
+                        .None => {
+                            assert false
+                        }
+                    }
+                    // itag 250 has no codecs= parameter: codec is omitted.
+                    match arr_at(streams, 2) {
+                        .Some(s2) => {
+                            assert u64_field(s2, "itag") == .Some(250)
+                            assert str_field(s2, "mime") == .Some("audio/webm")
+                            assert obj_field(s2, "codec") is .None
+                        }
+                        .None => {
+                            assert false
+                        }
+                    }
+                }
+                .None => {
+                    assert false
+                }
+            }
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve format selection prefers audio/webm on equal bitrate" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let tie_body = "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":140,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=140&scrubbed=1\",\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":100000},{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"bitrate\":100000}]}}"
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", tie_body)
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(json) => {
+            let bytes = std.bytes.of_str(json)
+            let root = std.json.Cursor.new(bytes.view_of())
+            match obj_field(root, "streams") {
+                .Some(streams) => {
+                    match arr_at(streams, 0) {
+                        .Some(s0) => {
+                            assert u64_field(s0, "itag") == .Some(251)
+                            assert str_field(s0, "mime") == .Some("audio/webm")
+                        }
+                        .None => {
+                            assert false
+                        }
+                    }
+                    match arr_at(streams, 1) {
+                        .Some(s1) => {
+                            assert u64_field(s1, "itag") == .Some(140)
+                        }
+                        .None => {
+                            assert false
+                        }
+                    }
+                    assert arr_at(streams, 2) is .None
+                }
+                .None => {
+                    assert false
+                }
+            }
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+test "resolve OK without direct audio streams is unavailable NO_DIRECT_STREAMS" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    // (a) streamingData with only a video format.
+    let r1 = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":137,\"url\":\"https://scrubbed.googlevideo.com/v\",\"mimeType\":\"video/mp4; codecs=\\\"avc1.640020\\\"\",\"bitrate\":134296}]}}")
+    })
+    match r1 {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+            assert e.provider_code == .Some("NO_DIRECT_STREAMS")
+        }
+    }
+    // (b) no streamingData at all.
+    let r2 = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", "{\"playabilityStatus\":{\"status\":\"OK\"}}")
+    })
+    match r2 {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+            assert e.provider_code == .Some("NO_DIRECT_STREAMS")
+        }
+    }
+    assert calls.len() == 2
+}
+
+// ---- Response size and transport errors -------------------------------------------------------
+
+test "resolve player response over MAX_PLAYER_RESPONSE_BYTES is transient PLAYER_TOO_LARGE" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let big = std.text.repeat("A", 524_289)
+    let result = handle_resolve(RESOLVE_TEST_INPUT_PINNED_VISIONOS, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", big)
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("PLAYER_TOO_LARGE")
+        }
+    }
+}
+
+test "resolve status 0 transport failure is transient HTTP_TRANSPORT, no fallback" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .Some(RESOLVE_TEST_VD1) }
+    let result = handle_resolve(RESOLVE_TEST_INPUT_DEFAULT, mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(0, "{}", "")
+    })
+    assert calls.len() == 1
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("HTTP_TRANSPORT")
+        }
+    }
+}
+
+// ---- warmUp -------------------------------------------------------------------------------------
+
+test "resolve warmUp caches visitorData; a second call reports cached without fetching" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let first = handle_warm_up(mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_sw_js_res(RESOLVE_TEST_VD1)
+    })
+    match first {
+        .Ok(json) => {
+            assert json.contains("\"warmed\":true")
+            assert json.contains("\"cached\":false")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    assert calls.len() == 1
+    assert calls[0] == RESOLVE_TEST_SW_JS_URL
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD1)
+    let second = handle_warm_up(mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_sw_js_res(RESOLVE_TEST_VD2)
+    })
+    match second {
+        .Ok(json) => {
+            assert json.contains("\"warmed\":true")
+            assert json.contains("\"cached\":true")
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    // Already cached: no new request, token unchanged.
+    assert calls.len() == 1
+    assert visitor.visitor_data == .Some(RESOLVE_TEST_VD1)
+}
+
+test "resolve warmUp propagates an sw.js_data HTTP failure and leaves the cache empty" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_warm_up(mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(500, "{}", "{\"error\":\"scrubbed\"}")
+    })
+    assert calls.len() == 1
+    assert visitor.visitor_data is .None
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("HTTP_500")
+        }
+    }
+}
+
+test "resolve warmUp rejects an unusable sw.js_data body" {
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let result = handle_warm_up(mut visitor, .None, { req =>
+        calls.push("${req.method} ${req.url}")
+        resolve_test_res(200, "{}", "not json")
+    })
+    assert calls.len() == 1
+    assert visitor.visitor_data is .None
+    match result {
+        .Ok(_) => {
+            assert false
+        }
+        .Err(e) => {
+            assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+            assert e.provider_code == .Some("SW_JS_DATA_MISSING")
+        }
+    }
+}

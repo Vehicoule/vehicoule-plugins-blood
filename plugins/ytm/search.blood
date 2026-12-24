@@ -1,0 +1,869 @@
+namespace vehicoule.plugins.ytm
+
+// Search & lyricsSearch for the YTM plugin (Wave 2A).
+//
+// Implements the multi-kind Innertube search (track / video / album / artist /
+// playlist / all) on top of common.blood, mirroring the Rust reference at
+// vehicule-plugins/plugins/ytm/src/lib.rs (innertube_search, parse_search_response,
+// parse_music_item, handle_search, handle_lyrics_search) extended per the
+// CONTRACT.md Blood-rewrite notice for multi-kind search.
+//
+// Pattern: Wave 1E injectable-fetch. The pure operations take a
+// `fetch: HttpReq -> HttpRes` closure so unit tests script the HTTP layer
+// without `Host`. The production wrapper (Wave 3A, ytm.blood) passes a closure
+// that calls `innertube_post_json`.
+//
+// Error discipline (C1): never return a silent empty ok on errors or malformed
+// JSON. HTTP failures map through `map_ytm_http_error`; a 200 with a
+// wrong-shape/unparseable body maps to `transient` / `SEARCH_MALFORMED`; an
+// over-size body maps to `transient` / `SEARCH_TOO_LARGE`; transport failure
+// (status 0) maps to `transient` / `HTTP_TRANSPORT`.
+//
+// Naming: all private helpers carry a `search_` prefix to avoid collisions
+// with the parallel Wave 2 modules (candidates.blood, web_recovery.blood)
+// in this shared namespace.
+
+// ---- Search params for additional kinds (live-verified 2026-12-24) -------------
+
+pub const ALBUM_SEARCH_PARAMS: str = "EgWKAQIYAWoKEAMQBBAJEAoQBRAV"
+pub const ARTIST_SEARCH_PARAMS: str = "EgWKAQIgAWoKEAMQBBAJEAoQBRAV"
+pub const PLAYLIST_SEARCH_PARAMS: str = "EgWKAQIoAWoKEAMQBBAJEAoQBRAV"
+
+// ---- Output wire structs ---------------------------------------------------------
+
+/// `search` result (CONTRACT.md §5): `{ query, items: SearchItem[] }`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchOutput {
+    pub query: str
+    pub items: Vec<SearchItem>
+}
+
+/// `lyricsSearch` result (CONTRACT.md §5): `{ query, candidates: TrackCandidate[] }`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LyricsSearchOutput {
+    pub query: str
+    pub candidates: Vec<TrackCandidate>
+}
+
+// ---- Kind → params mapping ---------------------------------------------------------
+
+/// Returns the Innertube `params` token for a search kind, or `.None` for
+/// `all` / omitted kind (unfiltered search omits `params` entirely).
+pub fn search_params_for_kind(kind: str) -> Option<str> {
+    if kind == "track" { return .Some(SONG_SEARCH_PARAMS) }
+    if kind == "video" { return .Some(VIDEO_SEARCH_PARAMS) }
+    if kind == "album" { return .Some(ALBUM_SEARCH_PARAMS) }
+    if kind == "artist" { return .Some(ARTIST_SEARCH_PARAMS) }
+    if kind == "playlist" { return .Some(PLAYLIST_SEARCH_PARAMS) }
+    .None
+}
+
+/// Whether a kind string is accepted by the search input schema.
+priv fn search_is_valid_kind(kind: str) -> bool {
+    kind == "track" || kind == "video" || kind == "album"
+        || kind == "artist" || kind == "playlist" || kind == "all"
+}
+
+// ---- Input parsing -------------------------------------------------------------------
+
+/// Parsed and validated `search` params.
+struct SearchInputParsed {
+    query: str
+    /// `.None` means unfiltered (`all` or omitted kind).
+    kind: Option<str>
+    limit: u64
+    locale: Option<str>
+}
+
+priv fn search_parse_input(input_json: str) -> Result<SearchInputParsed, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+
+    // query (required, non-null, non-empty, bounded)
+    let query_opt = vehicoule.sdk.contract.non_null_str(c, "query") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
+    }
+    let .Some(query_raw) = query_opt else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("search requires a query"))
+    }
+    let query = query_raw.trim()
+    if query.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("Search query must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("query", query, MAX_QUERY_BYTES)?
+
+    // universe (optional; only "music" is covered)
+    let universe_opt = vehicoule.sdk.contract.non_null_str(c, "universe") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
+    }
+    if universe_opt is .Some(u) {
+        if u != "music" {
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported(
+                "org.vehicoule.ytm searches universe 'music' only",
+            ))
+        }
+    }
+
+    // kind (optional; "all" and omission both mean unfiltered)
+    let kind_opt = vehicoule.sdk.contract.non_null_str(c, "kind") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
+    }
+    let kind: Option<str> = .None
+    if kind_opt is .Some(k) {
+        if !search_is_valid_kind(k) {
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported("Unsupported search kind: $k"))
+        }
+        if k != "all" {
+            kind = .Some(k)
+        }
+    }
+
+    // limit (optional; default 10, range 1..=50)
+    let limit_opt = vehicoule.sdk.contract.non_null_u64(c, "limit") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
+    }
+    let limit: u64 = 10
+    if limit_opt is .Some(l) {
+        vehicoule.sdk.contract.check_limit(l)?
+        limit = l
+    }
+
+    // locale (optional)
+    let locale = vehicoule.sdk.contract.non_null_str(c, "locale") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
+    }
+
+    .Ok(SearchInputParsed {
+        query: query,
+        kind: kind,
+        limit: limit,
+        locale: locale,
+    })
+}
+
+/// Parses and validates `lyricsSearch` params. Returns `(query, limit)`.
+priv fn search_parse_lyrics_input(input_json: str) -> Result<(str, u64), vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+
+    let query_opt = vehicoule.sdk.contract.non_null_str(c, "lyricQuery") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid lyricsSearch input JSON"))
+    }
+    let .Some(query_raw) = query_opt else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("lyricsSearch requires a lyricQuery"))
+    }
+    let query = query_raw.trim()
+    if query.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("lyricQuery must not be empty"))
+    }
+    vehicoule.sdk.contract.check_len("lyricQuery", query, MAX_QUERY_BYTES)?
+
+    let limit_opt = vehicoule.sdk.contract.non_null_u64(c, "limit") catch {
+        std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid lyricsSearch input JSON"))
+    }
+    let limit: u64 = 10
+    if limit_opt is .Some(l) {
+        vehicoule.sdk.contract.check_limit(l)?
+        limit = l
+    }
+
+    .Ok((query, limit))
+}
+
+// ---- Request building ------------------------------------------------------------------
+
+/// Normalizes the `hl` client field from the optional `locale` input.
+/// Mirrors the Rust reference: alphanumeric + `-`, at most 16 bytes, else "en".
+priv fn search_normalize_hl(locale: Option<str>) -> str {
+    if locale is .Some(loc) {
+        let trimmed = loc.trim()
+        if !trimmed.is_empty() && trimmed.len() <= 16 {
+            let valid = true
+            for i in 0..trimmed.len() {
+                let b = trimmed.byte(i)
+                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '-'
+                if !ok {
+                    valid = false
+                    break
+                }
+            }
+            if valid { return trimmed }
+        }
+    }
+    "en"
+}
+
+/// Builds the Innertube search request body JSON.
+priv fn search_build_body(query: str, params: Option<str>, visitor: Option<str>, hl: str, gl: str) -> str {
+    let ctx = web_remix_context(visitor, hl, gl)
+    let params_field = if params is .Some(p) {
+        ",\"params\":\"${json_escape(p)}\""
+    } else {
+        ""
+    }
+    "{\"context\":{\"client\":${ctx}},\"query\":\"${json_escape(query)}\"${params_field}}"
+}
+
+/// Builds the request headers JSON for the Innertube search call.
+/// `SEARCH_FIELD_MASK` contains no JSON-special characters (no quotes,
+/// backslashes, or control chars), so it is interpolated verbatim.
+priv fn search_build_headers() -> str {
+    "{\"Content-Type\":\"application/json\",\"Origin\":\"${MUSIC_ORIGIN}\",\"X-Youtube-Client-Name\":\"${WEB_REMIX_CLIENT_ID}\",\"X-Youtube-Client-Version\":\"${WEB_REMIX_VERSION}\",\"X-Goog-FieldMask\":\"${SEARCH_FIELD_MASK}\",\"User-Agent\":\"${SAFARI_UA}\"}"
+}
+
+priv fn search_build_request(body_json: str) -> HttpReq {
+    HttpReq {
+        url: SEARCH_URL,
+        method: "POST",
+        headers_json: search_build_headers(),
+        body: std.bytes.of_str(body_json),
+    }
+}
+
+// ---- JSON traversal helpers for search items ---------------------------------------------
+
+/// Extracts the `pageType` from a run's `navigationEndpoint.browseEndpoint`.
+priv fn search_run_page_type(run: std.json.Cursor) -> Option<str> {
+    let .Some(ne) = obj_field(run, "navigationEndpoint") else { return .None }
+    let .Some(be) = obj_field(ne, "browseEndpoint") else { return .None }
+    let .Some(configs) = obj_field(be, "browseEndpointContextSupportedConfigs") else { return .None }
+    let .Some(music_config) = obj_field(configs, "browseEndpointContextMusicConfig") else { return .None }
+    str_field(music_config, "pageType")
+}
+
+/// Extracts the `browseId` from a run's `navigationEndpoint.browseEndpoint`.
+priv fn search_run_browse_id(run: std.json.Cursor) -> Option<str> {
+    let .Some(ne) = obj_field(run, "navigationEndpoint") else { return .None }
+    let .Some(be) = obj_field(ne, "browseEndpoint") else { return .None }
+    str_field(be, "browseId")
+}
+
+/// Extracts the `musicVideoType` from a run's `navigationEndpoint.watchEndpoint`.
+priv fn search_run_music_video_type(run: std.json.Cursor) -> Option<str> {
+    let .Some(ne) = obj_field(run, "navigationEndpoint") else { return .None }
+    let .Some(we) = obj_field(ne, "watchEndpoint") else { return .None }
+    let .Some(configs) = obj_field(we, "watchEndpointMusicSupportedConfigs") else { return .None }
+    let .Some(music_config) = obj_field(configs, "watchEndpointMusicConfig") else { return .None }
+    str_field(music_config, "musicVideoType")
+}
+
+/// Whether the renderer carries a `MUSIC_EXPLICIT_BADGE` inline badge.
+priv fn search_has_explicit_badge(renderer: std.json.Cursor) -> bool {
+    let .Some(badges) = obj_field(renderer, "badges") else { return false }
+    let scanning = true
+    while scanning {
+        let next = badges.next_elem() catch { std.json.Bad { .. } => return false }
+        if next is .Some(badge) {
+            let inline = obj_field(badge, "musicInlineBadgeRenderer")
+            if inline is .Some(il) {
+                let icon = obj_field(il, "icon")
+                if icon is .Some(ic) {
+                    let icon_type = str_field(ic, "iconType")
+                    if icon_type is .Some(t) && t == "MUSIC_EXPLICIT_BADGE" { return true }
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+    false
+}
+
+/// Extracts the artwork URL from a renderer's thumbnail.
+priv fn search_extract_artwork(renderer: std.json.Cursor) -> Option<str> {
+    let .Some(thumb) = obj_field(renderer, "thumbnail") else { return .None }
+    let .Some(mtr) = obj_field(thumb, "musicThumbnailRenderer") else { return .None }
+    let .Some(t) = obj_field(mtr, "thumbnail") else { return .None }
+    best_thumbnail(t)
+}
+
+// ---- Raw item parsing ----------------------------------------------------------------------
+
+/// A fully parsed search result item before conversion to the wire type.
+/// Carries the `explicit` flag needed by `TrackCandidate` but absent from
+/// `SearchItem`.
+struct SearchRawItem {
+    kind: str
+    id: str
+    title: str
+    subtitle: Option<str>
+    artists: Vec<str>
+    album: Option<str>
+    duration_ms: Option<u64>
+    year: Option<str>
+    item_count: Option<u64>
+    artwork_url: Option<str>
+    browse_id: Option<str>
+    explicit: Option<bool>
+}
+
+/// Structured fields parsed from the subtitle runs of one item.
+struct SearchSubtitleFields {
+    artists: Vec<str>
+    album: Option<str>
+    duration_ms: Option<u64>
+    year: Option<str>
+    subtitle_text: str
+}
+
+priv fn search_raw_to_item(move raw: SearchRawItem) -> SearchItem {
+    SearchItem {
+        kind: raw.kind,
+        id: raw.id,
+        title: raw.title,
+        subtitle: raw.subtitle,
+        artists: raw.artists,
+        album: raw.album,
+        duration_ms: raw.duration_ms,
+        year: raw.year,
+        item_count: raw.item_count,
+        artwork_url: raw.artwork_url,
+        browse_id: raw.browse_id,
+    }
+}
+
+priv fn search_raw_to_candidate(move raw: SearchRawItem) -> TrackCandidate {
+    TrackCandidate {
+        provider_id: raw.id,
+        title: raw.title,
+        artists: raw.artists,
+        album: raw.album,
+        duration_ms: raw.duration_ms,
+        isrc: .None,
+        explicit: raw.explicit,
+        artwork_url: raw.artwork_url,
+    }
+}
+
+/// Detects the kind of a `musicResponsiveListItemRenderer` when the search
+/// was unfiltered. Returns `.None` when no kind can be determined.
+priv fn search_detect_kind(renderer: std.json.Cursor, title_run: std.json.Cursor) -> Option<str> {
+    // Song / video: playlistItemData.videoId is present.
+    let pird = obj_field(renderer, "playlistItemData")
+    if pird is .Some(pd) {
+        if str_field(pd, "videoId") is .Some(_) {
+            let mvt = search_run_music_video_type(title_run)
+            if mvt is .Some(t) && t == "MUSIC_VIDEO_TYPE_OMV" { return .Some("video") }
+            return .Some("track")
+        }
+    }
+    // Album / artist / playlist: title run's browseEndpoint pageType.
+    let page_type = search_run_page_type(title_run)
+    if page_type is .Some(pt) {
+        if pt == "MUSIC_PAGE_TYPE_ALBUM" { return .Some("album") }
+        if pt == "MUSIC_PAGE_TYPE_ARTIST" { return .Some("artist") }
+        if pt == "MUSIC_PAGE_TYPE_PLAYLIST" { return .Some("playlist") }
+    }
+    .None
+}
+
+/// Parses the subtitle runs from `flexColumns[1]` into structured fields.
+priv fn search_parse_subtitle_runs(renderer: std.json.Cursor, kind: str) -> SearchSubtitleFields {
+    let artists = Vec.new<str>()
+    let album: Option<str> = .None
+    let duration_ms: Option<u64> = .None
+    let year: Option<str> = .None
+    let subtitle_text = std.text.with_capacity(64)
+
+    let .Some(flex_columns) = obj_field(renderer, "flexColumns") else {
+        return SearchSubtitleFields {
+            artists: artists,
+            album: album,
+            duration_ms: duration_ms,
+            year: year,
+            subtitle_text: subtitle_text,
+        }
+    }
+    let .Some(col1) = arr_at(flex_columns, 1) else {
+        return SearchSubtitleFields {
+            artists: artists,
+            album: album,
+            duration_ms: duration_ms,
+            year: year,
+            subtitle_text: subtitle_text,
+        }
+    }
+    let .Some(col1_renderer) = obj_field(col1, "musicResponsiveListItemFlexColumnRenderer") else {
+        return SearchSubtitleFields {
+            artists: artists,
+            album: album,
+            duration_ms: duration_ms,
+            year: year,
+            subtitle_text: subtitle_text,
+        }
+    }
+    let .Some(text1) = obj_field(col1_renderer, "text") else {
+        return SearchSubtitleFields {
+            artists: artists,
+            album: album,
+            duration_ms: duration_ms,
+            year: year,
+            subtitle_text: subtitle_text,
+        }
+    }
+    let .Some(runs) = obj_field(text1, "runs") else {
+        return SearchSubtitleFields {
+            artists: artists,
+            album: album,
+            duration_ms: duration_ms,
+            year: year,
+            subtitle_text: subtitle_text,
+        }
+    }
+
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => break }
+        if next is .Some(run) {
+            let text_opt = str_field(run, "text")
+            if text_opt is .Some(text_raw) {
+                let text = text_raw.trim()
+                if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
+                    // Skip pure separators.
+                    let is_sep = text == "•" || text == "&" || text == ","
+                    if !is_sep {
+                        if !subtitle_text.is_empty() { subtitle_text.push(" ") }
+                        subtitle_text.push(text)
+                        let page_type = search_run_page_type(run)
+                        if page_type is .Some(pt) {
+                            if pt == "MUSIC_PAGE_TYPE_ARTIST" {
+                                if artists.len() < MAX_ARTISTS {
+                                    artists.push(text)
+                                }
+                            } else if pt == "MUSIC_PAGE_TYPE_ALBUM" {
+                                if album is .None {
+                                    album = .Some(text)
+                                }
+                            }
+                        } else {
+                            // No pageType: could be a duration, year, view count, or label.
+                            let dur = parse_duration_ms(text)
+                            if dur is .Some(ms) {
+                                duration_ms = .Some(ms)
+                            } else if kind == "album" && year is .None && text.len() == 4 {
+                                // For albums, a bare 4-digit run after the artist is the year.
+                                let all_digits = true
+                                for i in 0..text.len() {
+                                    let b = text.byte(i)
+                                    if b < '0' || b > '9' {
+                                        all_digits = false
+                                        break
+                                    }
+                                }
+                                if all_digits {
+                                    year = .Some(text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+
+    SearchSubtitleFields {
+        artists: artists,
+        album: album,
+        duration_ms: duration_ms,
+        year: year,
+        subtitle_text: subtitle_text,
+    }
+}
+
+/// Parses one `musicResponsiveListItemRenderer` cursor into a `SearchRawItem`.
+/// `kind_hint` is `.Some(k)` for filtered searches (all items are kind `k`)
+/// and `.None` for unfiltered searches (kind is detected per item).
+/// Returns `.None` when the item cannot be parsed (missing title, ID, etc.).
+priv fn search_parse_item_renderer(renderer: std.json.Cursor, kind_hint: Option<str>) -> Option<SearchRawItem> {
+    // Title from flexColumns[0].
+    let .Some(flex_columns) = obj_field(renderer, "flexColumns") else { return .None }
+    let .Some(col0) = arr_at(flex_columns, 0) else { return .None }
+    let .Some(col0_renderer) = obj_field(col0, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+    let .Some(text0) = obj_field(col0_renderer, "text") else { return .None }
+    let .Some(runs0) = obj_field(text0, "runs") else { return .None }
+    let .Some(title_run) = arr_at(runs0, 0) else { return .None }
+    let .Some(title_raw) = str_field(title_run, "text") else { return .None }
+    let title = title_raw.trim()
+    if title.is_empty() || title.len() > MAX_TEXT_BYTES { return .None }
+
+    // Determine kind.
+    let kind: str = ""
+    if kind_hint is .Some(k) {
+        kind = k.clone()
+    } else {
+        let .Some(dk) = search_detect_kind(renderer, title_run) else { return .None }
+        kind = dk
+    }
+
+    // Determine ID based on kind. Track/video use playlistItemData.videoId;
+    // album/artist/playlist use the title run's browseEndpoint.browseId.
+    let browse_id: Option<str> = .None
+    let id: str = ""
+    if kind == "track" || kind == "video" {
+        let .Some(pird) = obj_field(renderer, "playlistItemData") else { return .None }
+        let .Some(vid) = str_field(pird, "videoId") else { return .None }
+        if vid.is_empty() || vid.len() > MAX_ID_BYTES { return .None }
+        id = vid
+    } else {
+        let .Some(bid) = search_run_browse_id(title_run) else { return .None }
+        if bid.is_empty() || bid.len() > MAX_ID_BYTES { return .None }
+        id = bid.clone()
+        browse_id = .Some(bid)
+    }
+
+    // Parse subtitle runs.
+    let sub = search_parse_subtitle_runs(renderer, kind)
+
+    // Build subtitle: joined text for non-track kinds, None for tracks/videos.
+    let subtitle: Option<str> = .None
+    if kind != "track" && kind != "video" {
+        let trimmed_sub = sub.subtitle_text.trim()
+        if !trimmed_sub.is_empty() {
+            subtitle = .Some(trimmed_sub)
+        }
+    }
+
+    // Artwork and explicit badge.
+    let artwork_url = search_extract_artwork(renderer)
+    let explicit: Option<bool> = .None
+    if search_has_explicit_badge(renderer) {
+        explicit = .Some(true)
+    }
+
+    .Some(SearchRawItem {
+        kind: kind,
+        id: id,
+        title: title,
+        subtitle: subtitle,
+        artists: sub.artists,
+        album: sub.album,
+        duration_ms: sub.duration_ms,
+        year: sub.year,
+        item_count: .None,
+        artwork_url: artwork_url,
+        browse_id: browse_id,
+        explicit: explicit,
+    })
+}
+
+// ---- Section walking -------------------------------------------------------------------------
+
+/// Collects items from a `contents` array cursor (the array inside
+/// `musicShelfRenderer.contents`, `itemSectionRenderer.contents`, or
+/// `musicCardShelfRenderer.contents`). Each element is expected to wrap a
+/// `musicResponsiveListItemRenderer`. Returns `true` when the limit was reached.
+priv fn search_collect_from_contents(
+    mut contents: std.json.Cursor,
+    kind_hint: Option<str>,
+    limit: u64,
+    mut out: Vec<SearchRawItem>,
+) -> bool {
+    let scanning = true
+    while scanning {
+        let next = contents.next_elem() catch { std.json.Bad { .. } => return out.len() >= limit }
+        if next is .Some(elem) {
+            let renderer = obj_field(elem, "musicResponsiveListItemRenderer")
+            if renderer is .Some(r) {
+                let parsed = search_parse_item_renderer(r, kind_hint)
+                if parsed is .Some(item) {
+                    out.push(item)
+                    if out.len() >= limit { return true }
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+    out.len() >= limit
+}
+
+/// Walks one section of `sectionListRenderer.contents[]`, dispatching on the
+/// renderer type. Returns `true` when the limit was reached.
+priv fn search_walk_section(
+    section: std.json.Cursor,
+    kind_hint: Option<str>,
+    limit: u64,
+    mut out: Vec<SearchRawItem>,
+) -> bool {
+    // musicShelfRenderer (filtered search + unfiltered shelves)
+    let shelf = obj_field(section, "musicShelfRenderer")
+    if shelf is .Some(sh) {
+        let .Some(c) = obj_field(sh, "contents") else { return false }
+        if search_collect_from_contents(mut c, kind_hint, limit, mut out) { return true }
+        return false
+    }
+    // itemSectionRenderer (unfiltered search)
+    let item_section = obj_field(section, "itemSectionRenderer")
+    if item_section is .Some(isr) {
+        let .Some(c) = obj_field(isr, "contents") else { return false }
+        if search_collect_from_contents(mut c, kind_hint, limit, mut out) { return true }
+        return false
+    }
+    // musicCardShelfRenderer (unfiltered top result card + nested songs)
+    let card_shelf = obj_field(section, "musicCardShelfRenderer")
+    if card_shelf is .Some(cs) {
+        let .Some(c) = obj_field(cs, "contents") else { return false }
+        if search_collect_from_contents(mut c, kind_hint, limit, mut out) { return true }
+        return false
+    }
+    // Unknown section type: skip safely.
+    false
+}
+
+// ---- Response parsing --------------------------------------------------------------------------
+
+/// Parses a search response body into raw items. Shared by the public
+/// `parse_search_response_items` and the internal lyricsSearch path.
+///
+/// Error cases (C1 — never a silent empty ok):
+/// - Body over `MAX_SEARCH_RESPONSE_BYTES` → `transient` / `SEARCH_TOO_LARGE`
+/// - Invalid JSON, missing `contents` / `tabbedSearchResultsRenderer` / `tabs`,
+///   empty `tabs`, or missing `tabRenderer` / `content` / `sectionListRenderer`
+///   / `contents` at any tab → `transient` / `SEARCH_MALFORMED`
+/// - A tab whose `sectionListRenderer.contents` is an empty array, or whose
+///   sections carry no recognized renderer, is an explicit empty result (Ok).
+priv fn search_parse_response_raw(
+    body: str,
+    kind_filter: Option<str>,
+    limit: u64,
+) -> Result<Vec<SearchRawItem>, vehicoule.sdk.contract.PluginError> {
+    if body.len() > MAX_SEARCH_RESPONSE_BYTES {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response exceeded the size cap")
+                .with_provider_code("SEARCH_TOO_LARGE"),
+        )
+    }
+
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    // contents.tabbedSearchResultsRenderer.tabs
+    let .Some(contents) = obj_field(root, "contents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response missing contents")
+                .with_provider_code("SEARCH_MALFORMED"),
+        )
+    }
+    let .Some(tabbed) = obj_field(contents, "tabbedSearchResultsRenderer") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response missing tabbedSearchResultsRenderer")
+                .with_provider_code("SEARCH_MALFORMED"),
+        )
+    }
+    let .Some(tabs) = obj_field(tabbed, "tabs") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response missing tabs")
+                .with_provider_code("SEARCH_MALFORMED"),
+        )
+    }
+
+    // Empty tabs array is a changed/malformed response, not "no results".
+    let first_tab = arr_at(tabs, 0)
+    if first_tab is .None {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response had empty tabs")
+                .with_provider_code("SEARCH_MALFORMED"),
+        )
+    }
+
+    let out = Vec.new<SearchRawItem>()
+    let tab_idx: u64 = 0
+    let scanning_tabs = true
+    while scanning_tabs {
+        let tab = arr_at(tabs, tab_idx)
+        if tab is .None {
+            scanning_tabs = false
+        } else {
+            if tab is .Some(tab_cursor) {
+                // tabRenderer.content.sectionListRenderer.contents
+                let .Some(tab_renderer) = obj_field(tab_cursor, "tabRenderer") else {
+                    return .Err(
+                        vehicoule.sdk.contract.PluginError.transient("Search tab missing tabRenderer")
+                            .with_provider_code("SEARCH_MALFORMED"),
+                    )
+                }
+                let .Some(tab_content) = obj_field(tab_renderer, "content") else {
+                    return .Err(
+                        vehicoule.sdk.contract.PluginError.transient("Search tab missing content")
+                            .with_provider_code("SEARCH_MALFORMED"),
+                    )
+                }
+                let .Some(section_list) = obj_field(tab_content, "sectionListRenderer") else {
+                    return .Err(
+                        vehicoule.sdk.contract.PluginError.transient("Search tab missing sectionListRenderer")
+                            .with_provider_code("SEARCH_MALFORMED"),
+                    )
+                }
+                let .Some(sections) = obj_field(section_list, "contents") else {
+                    return .Err(
+                        vehicoule.sdk.contract.PluginError.transient("Search sectionListRenderer missing contents")
+                            .with_provider_code("SEARCH_MALFORMED"),
+                    )
+                }
+
+                // Walk each section.
+                let section_idx: u64 = 0
+                let scanning_sections = true
+                while scanning_sections {
+                    let section = arr_at(sections, section_idx)
+                    if section is .None {
+                        scanning_sections = false
+                    } else {
+                        if section is .Some(sec_cursor) {
+                            if search_walk_section(sec_cursor, kind_filter, limit, mut out) {
+                                return .Ok(out)
+                            }
+                            section_idx += 1
+                        } else {
+                            scanning_sections = false
+                        }
+                    }
+                }
+                tab_idx += 1
+            } else {
+                scanning_tabs = false
+            }
+        }
+    }
+
+    .Ok(out)
+}
+
+/// Parses a search response body into `SearchItem`s.
+///
+/// `kind_filter` is `.Some(k)` for filtered searches (all items are treated
+/// as kind `k`) and `.None` for unfiltered searches (kind is detected per
+/// item from `playlistItemData.videoId` / `browseEndpoint.pageType`).
+///
+/// Named `parse_search_response_items` (not `parse_search_response`) to avoid
+/// colliding with the private `parse_search_response` in candidates.blood
+/// (same namespace, parallel Wave 2 module).
+pub fn parse_search_response_items(
+    body: str,
+    kind_filter: Option<str>,
+    limit: u64,
+) -> Result<Vec<SearchItem>, vehicoule.sdk.contract.PluginError> {
+    let raw_items = search_parse_response_raw(body, kind_filter, limit)?
+    let items = Vec.new<SearchItem>()
+    let taken = std.mem.take(mut raw_items)
+    for raw in move taken {
+        items.push(search_raw_to_item(raw))
+    }
+    .Ok(items)
+}
+
+// ---- HTTP execution ------------------------------------------------------------------------------
+
+/// Executes one Innertube search and returns the parsed raw items.
+/// Shared by `handle_search` and `handle_lyrics_search`.
+priv fn search_execute(
+    query: str,
+    kind: Option<str>,
+    limit: u64,
+    locale: Option<str>,
+    visitor: Option<str>,
+    now_epoch_secs: Option<i64>,
+    fetch: HttpReq -> HttpRes,
+) -> Result<Vec<SearchRawItem>, vehicoule.sdk.contract.PluginError> {
+    let params: Option<str> = if kind is .Some(k) { search_params_for_kind(k) } else { .None }
+    let hl = search_normalize_hl(locale)
+    let gl = "US"
+    let body_json = search_build_body(query, params, visitor, hl, gl)
+    let req = search_build_request(body_json)
+    let res = fetch(req)
+
+    if res.status != 200 {
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
+    }
+
+    if res.body.len() > MAX_SEARCH_RESPONSE_BYTES {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response exceeded the size cap")
+                .with_provider_code("SEARCH_TOO_LARGE"),
+        )
+    }
+
+    let body_str = std.text.from_utf8_slice(res.body.view_of()) catch {
+        std.Malformed { .. } => return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response was not valid UTF-8")
+                .with_provider_code("SEARCH_MALFORMED"),
+        )
+    }
+
+    search_parse_response_raw(body_str, kind, limit)
+}
+
+// ---- Public handlers -------------------------------------------------------------------------------
+
+/// Handles a `search` invocation with an injectable fetch.
+///
+/// `input_json` is the raw `params` JSON object from the invoke request.
+/// Returns the contract JSON result string (`{"query":...,"items":[...]}`)
+/// on success, or a typed `PluginError` on failure. The caller (Wave 3A
+/// `ytm.blood`) wraps the result with `ok_envelope` / `err_envelope`.
+pub fn handle_search(
+    input_json: str,
+    visitor: Option<str>,
+    now_epoch_secs: Option<i64>,
+    fetch: HttpReq -> HttpRes,
+) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let input = search_parse_input(input_json)?
+    let raw_items = search_execute(
+        input.query,
+        input.kind,
+        input.limit,
+        input.locale,
+        visitor,
+        now_epoch_secs,
+        fetch,
+    )?
+    let items = Vec.new<SearchItem>()
+    let taken = std.mem.take(mut raw_items)
+    for raw in move taken {
+        items.push(search_raw_to_item(raw))
+    }
+    let output = SearchOutput {
+        query: input.query,
+        items: items,
+    }
+    .Ok(std.json.encode(output))
+}
+
+/// Handles a `lyricsSearch` invocation with an injectable fetch.
+///
+/// Always searches with the Songs filter (`SearchKind::Songs` in the Rust
+/// reference) and returns `TrackCandidate`s. `input_json` is the raw `params`
+/// JSON object. Returns the contract JSON result string
+/// (`{"query":...,"candidates":[...]}`) on success.
+pub fn handle_lyrics_search(
+    input_json: str,
+    visitor: Option<str>,
+    now_epoch_secs: Option<i64>,
+    fetch: HttpReq -> HttpRes,
+) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let (query, limit) = search_parse_lyrics_input(input_json)?
+    let raw_items = search_execute(
+        query,
+        .Some("track"),
+        limit,
+        .None,
+        visitor,
+        now_epoch_secs,
+        fetch,
+    )?
+    let candidates = Vec.new<TrackCandidate>()
+    let taken = std.mem.take(mut raw_items)
+    for raw in move taken {
+        candidates.push(search_raw_to_candidate(raw))
+    }
+    let output = LyricsSearchOutput {
+        query: query,
+        candidates: candidates,
+    }
+    .Ok(std.json.encode(output))
+}

@@ -1,7 +1,8 @@
 namespace vehicoule.sdk.contract
 
 // Shared Contract v1 wire types and helpers for Vehicoule Blood plugins.
-// Matches contract/CONTRACT.md (wire 1.0 / 1.1) and the Rust reference in
+// Matches contract/CONTRACT.md (wire 1.0 / 1.1), the additive wire 1.2 draft in
+// contract/EXPLORE-1.2.md, and the Rust reference in
 // vehicule-plugins/crates/vehicoule-contract/src/lib.rs.
 //
 // Optional fields are omitted rather than emitted as explicit `null`
@@ -12,8 +13,15 @@ namespace vehicoule.sdk.contract
 
 pub const CONTRACT_VERSION_1_0: str = "1.0"
 pub const CONTRACT_VERSION_1_1: str = "1.1"
+pub const CONTRACT_VERSION_1_2: str = "1.2"
 pub const FALLBACK_WIRE_VERSION: str = "1.0"
 pub const CONTRACT_MAJOR: u64 = 1
+
+/// Minor-version ceilings a plugin declares as its `max_minor` when calling
+/// `parse_invoke_request` / `negotiate_version` (wire 1.0 / 1.1 / 1.2).
+pub const CONTRACT_MINOR_1_0: u64 = 0
+pub const CONTRACT_MINOR_1_1: u64 = 1
+pub const CONTRACT_MINOR_1_2: u64 = 2
 
 /// Upper bound applied to any upstream Retry-After value (1 hour).
 pub const MAX_RETRY_AFTER_MS: u64 = 3_600_000
@@ -144,9 +152,11 @@ priv fn is_canonical_component(s: str) -> bool {
     true
 }
 
-/// Wire-version negotiation (CONTRACT.md §1): a plugin accepts the same major
-/// and any minor up to its own `max_minor`, and answers with the version it
-/// was asked for. Anything else gets `unsupported_format` in a `"1.0"` envelope.
+/// Wire-version negotiation (CONTRACT.md §1, extended by EXPLORE-1.2.md §1):
+/// a plugin accepts the same major and any minor up to its own `max_minor`
+/// (e.g. `CONTRACT_MINOR_1_0`/`CONTRACT_MINOR_1_1`/`CONTRACT_MINOR_1_2`), and
+/// answers with the version it was asked for. Anything else gets
+/// `unsupported_format` in a `"1.0"` envelope.
 pub fn negotiate_version(version: str, max_minor: u64) -> Result<str, PluginError> {
     let parts = version.split(".")
     if parts.len() != 2 {
@@ -169,6 +179,32 @@ pub fn negotiate_version(version: str, max_minor: u64) -> Result<str, PluginErro
         return .Err(PluginError.unsupported("Unsupported contractVersion"))
     }
     .Ok(version.clone())
+}
+
+/// Extracts the minor component from a canonical `major.minor` wire version
+/// string (CONTRACT.md §1). Returns `.None` for non-canonical input or a major
+/// other than `CONTRACT_MAJOR`. Use this to gate version-specific methods and
+/// fields on the negotiated version, e.g.
+/// `(dispatch_minor(req.version) ?? 0) >= CONTRACT_MINOR_1_2` for wire 1.2
+/// surfaces (EXPLORE-1.2.md §1.4).
+pub fn dispatch_minor(version: str) -> Option<u64> {
+    let parts = version.split(".")
+    if parts.len() != 2 { return .None }
+    let major_str = parts[0]
+    let minor_str = parts[1]
+    if !is_canonical_component(major_str) || !is_canonical_component(minor_str) {
+        return .None
+    }
+    let major = std.num.parse_u64(major_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if major != CONTRACT_MAJOR { return .None }
+    let minor = std.num.parse_u64(minor_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(minor)
 }
 
 // ---- InvokeRequest parsing ---------------------------------------------------
