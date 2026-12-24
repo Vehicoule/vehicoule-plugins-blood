@@ -11,13 +11,14 @@ namespace vehicoule.plugins.lrclib
 //   validated against the response artist's credits() decomposition; a
 //   mismatched artist rejects the record as no_match / ARTIST_MISMATCH.
 //
-// normalize() folds ASCII + Latin-1 Supplement + Latin Extended-A exactly like
-// Rust's char::to_lowercase (verified exhaustively for U+0000..=U+017F,
-// including the U+0130 two-scalar expansion). Code points at U+0180 and above
-// are left unfolded where Rust would fold them (Latin Extended-B, Greek,
-// Cyrillic, ...): a safe-direction approximation that can only reject matches
-// the reference would accept, never accept ones it would reject. The
-// whitespace set matches Rust's char::is_whitespace exactly.
+// Text normalization (normalize / credits / to_lower_char / is_whitespace)
+// lives in sdk/text.blood (vehicoule.sdk.text), shared with the YTM plugin.
+// It folds ASCII + Latin-1 Supplement + Latin Extended-A exactly like Rust's
+// char::to_lowercase (verified exhaustively for U+0000..=U+017F, including the
+// U+0130 two-scalar expansion). Code points at U+0180 and above are left
+// unfolded where Rust would fold them: a safe-direction approximation that
+// can only reject matches the reference would accept, never accept ones it
+// would reject. The whitespace set matches Rust's char::is_whitespace exactly.
 //
 // Build: see build.sh (wasm32-unknown-unknown, BLOOD_CPU=-mno-simd128).
 
@@ -39,9 +40,6 @@ priv const MAX_LRCLIB_ERROR_BYTES: u64 = 4_096
 priv const MAX_ERROR_NAME_BYTES: u64 = 64
 /// Wire-version ceiling: dispatch_minor accepts 1.0 only.
 priv const MAX_MINOR: u64 = 0
-
-/// Word-level collaboration separators, in the Rust reference's order.
-priv const WORD_SEPS: [str; 9] = ["&", "and", "feat.", "feat", "ft.", "featuring", "with", "x", "vs."]
 
 // ---- Types ----------------------------------------------------------------------
 
@@ -151,113 +149,10 @@ priv fn build_get_url(track_name: str, artist_name: str, album_name: Option<str>
 }
 
 // ---- Normalization and credits ----------------------------------------------------
-
-/// Unicode White_Space, matching Rust's char::is_whitespace exactly.
-priv fn is_whitespace(c: u32) -> bool {
-    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680
-        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
-        || c == 0x205F || c == 0x3000
-}
-
-/// Single-scalar lowercase, exact vs Rust's char::to_lowercase for
-/// U+0000..=U+017F (ASCII, Latin-1 Supplement, Latin Extended-A). Higher code
-/// points pass through unfolded (see the header note).
-priv fn to_lower_char(c: u32) -> u32 {
-    if c >= 0x41 && c <= 0x5A { return c + 0x20 }
-    if c >= 0xC0 && c <= 0xD6 { return c + 0x20 }
-    if c >= 0xD8 && c <= 0xDE { return c + 0x20 }
-    if c >= 0x100 && c <= 0x12F && c % 2 == 0 && c != 0x130 { return c + 1 }
-    if c >= 0x132 && c <= 0x137 && c % 2 == 0 { return c + 1 }
-    if c >= 0x139 && c <= 0x148 && c % 2 == 1 { return c + 1 }
-    if c >= 0x14A && c <= 0x177 && c % 2 == 0 { return c + 1 }
-    if c == 0x178 { return 0xFF }
-    if c >= 0x179 && c <= 0x17E && c % 2 == 1 { return c + 1 }
-    c
-}
-
-/// Pushes the lowercase form of one scalar; U+0130 expands to two scalars
-/// exactly like Rust's to_lowercase.
-priv fn push_lower(mut out: str, c: u32) {
-    if c == 0x130 {
-        std.text.push_scalar(mut out, 0x69)
-        std.text.push_scalar(mut out, 0x307)
-        return
-    }
-    std.text.push_scalar(mut out, to_lower_char(c))
-}
-
-/// Normalized comparison form: Unicode lowercase, whitespace collapsed to
-/// single spaces. No other folding (mirrors the Rust reference).
-priv fn normalize(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    let pushed = false
-    let i: u64 = 0
-    let len = s.len()
-    while i < len {
-        let d = std.text.decode_char(s, i)
-        if is_whitespace(d.c) {
-            i += d.len
-        } else {
-            if pushed { out.push(" ") }
-            pushed = true
-            let in_word = true
-            while in_word && i < len {
-                let d2 = std.text.decode_char(s, i)
-                if is_whitespace(d2.c) {
-                    in_word = false
-                } else {
-                    push_lower(mut out, d2.c)
-                    i += d2.len
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Normalized artist credit split into its explicit collaboration components
-/// in a single pass (mirrors the Rust reference byte-for-byte).
-priv fn credits(s: str) -> Vec<str> {
-    let n = normalize(s)
-    let out = Vec.new<str>()
-    let start: u64 = 0
-    let i: u64 = 0
-    let len = n.len()
-    while i < len {
-        let b = n.byte(i)
-        let sep: Option<(u64, u64)> = .None
-        if b == ',' || b == ';' || b == '/' {
-            sep = .Some((i, i + 1))
-        } else {
-            let leading_space = i == 0 || n.byte(i - 1) == ' '
-            if leading_space {
-                for word_sep in WORD_SEPS {
-                    if std.text.matches_at(n, i, word_sep) {
-                        let after = i + word_sep.len()
-                        if after == len || n.byte(after) == ' ' {
-                            let consume_from = if i > 0 { i - 1 } else { i }
-                            let consume_to = if after < len { after + 1 } else { after }
-                            sep = .Some((consume_from, consume_to))
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        if sep is .Some((seg_end, next_start)) {
-            let part = n[start..seg_end].trim()
-            if !part.is_empty() { out.push(part) }
-            start = next_start
-            i = next_start
-        } else {
-            let d = std.text.decode_char(n, i)
-            i += d.len
-        }
-    }
-    let tail = n[start..len].trim()
-    if !tail.is_empty() { out.push(tail) }
-    out
-}
+//
+// The shared helpers (normalize / credits / to_lower_char / is_whitespace /
+// push_lower / WORD_SEPS) live in sdk/text.blood (vehicoule.sdk.text) and are
+// used here via fully-qualified references.
 
 // ---- Error mapping -----------------------------------------------------------------
 
@@ -482,16 +377,16 @@ priv fn record_to_output(move rec: LrclibRecord, title: str, artists: [str], req
     let plain_lyrics = extract_lyrics(move rec.plain_lyrics)?
     let synced_lyrics = extract_lyrics(move rec.synced_lyrics)?
 
-    if normalize(track_name) != normalize(title) {
+    if vehicoule.sdk.text.normalize(track_name) != vehicoule.sdk.text.normalize(title) {
         return .Err(mismatch("TITLE_MISMATCH", "LRCLIB record title does not match the request"))
     }
 
-    let resp_norm = normalize(artist_name)
-    let resp_credits = credits(artist_name)
+    let resp_norm = vehicoule.sdk.text.normalize(artist_name)
+    let resp_credits = vehicoule.sdk.text.credits(artist_name)
     for requested in artists {
         let trimmed = requested.trim()
         if !trimmed.is_empty() {
-            let req_norm = normalize(trimmed)
+            let req_norm = vehicoule.sdk.text.normalize(trimmed)
             if resp_norm != req_norm && !resp_credits.contains(req_norm) {
                 return .Err(mismatch("ARTIST_MISMATCH", "LRCLIB record artist does not match the request"))
             }

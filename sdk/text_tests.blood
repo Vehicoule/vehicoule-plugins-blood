@@ -1,0 +1,135 @@
+namespace vehicoule.sdk.text_tests
+
+// Unit tests for sdk/text.blood. Run with: blood test sdk/
+//
+// Coverage ported from plugins/lrclib/lrclib_tests.blood (normalize/credits)
+// and plugins/ytm/common_tests.blood (ascii_lower) so the shared helpers are
+// pinned at the SDK layer.
+
+// ---- Helpers ---------------------------------------------------------------------
+
+priv fn vec_str_eq(v: Vec<str>, expected: [str]) -> bool {
+    if v.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if v[i] != expected[i] { return false }
+    }
+    true
+}
+
+// ---- is_whitespace ------------------------------------------------------------------
+
+test "is_whitespace matches Rust char::is_whitespace" {
+    // ASCII whitespace.
+    assert vehicoule.sdk.text.is_whitespace(0x20)   // space
+    assert vehicoule.sdk.text.is_whitespace(0x09)   // tab
+    assert vehicoule.sdk.text.is_whitespace(0x0A)   // LF
+    assert vehicoule.sdk.text.is_whitespace(0x0D)   // CR
+    // Latin-1.
+    assert vehicoule.sdk.text.is_whitespace(0x85)   // NEL
+    assert vehicoule.sdk.text.is_whitespace(0xA0)   // NBSP
+    // Unicode space separators.
+    assert vehicoule.sdk.text.is_whitespace(0x1680)
+    assert vehicoule.sdk.text.is_whitespace(0x2000)
+    assert vehicoule.sdk.text.is_whitespace(0x200A)
+    assert vehicoule.sdk.text.is_whitespace(0x2028)
+    assert vehicoule.sdk.text.is_whitespace(0x2029)
+    assert vehicoule.sdk.text.is_whitespace(0x202F)
+    assert vehicoule.sdk.text.is_whitespace(0x205F)
+    assert vehicoule.sdk.text.is_whitespace(0x3000)
+    // Non-whitespace.
+    assert !vehicoule.sdk.text.is_whitespace(0x41)  // 'A'
+    assert !vehicoule.sdk.text.is_whitespace(0x00)
+    assert !vehicoule.sdk.text.is_whitespace(0x200B) // zero-width space (NOT White_Space)
+}
+
+// ---- to_lower_char ---------------------------------------------------------------------
+
+test "to_lower_char folds ASCII" {
+    assert vehicoule.sdk.text.to_lower_char(0x41) == 0x61  // A -> a
+    assert vehicoule.sdk.text.to_lower_char(0x5A) == 0x7A  // Z -> z
+    assert vehicoule.sdk.text.to_lower_char(0x61) == 0x61  // a -> a
+    assert vehicoule.sdk.text.to_lower_char(0x30) == 0x30  // 0 -> 0
+}
+
+test "to_lower_char folds Latin-1 Supplement" {
+    assert vehicoule.sdk.text.to_lower_char(0xC0) == 0xE0  // À -> à
+    assert vehicoule.sdk.text.to_lower_char(0xD6) == 0xF6  // Ö -> ö
+    assert vehicoule.sdk.text.to_lower_char(0xD8) == 0xF8  // Ø -> ø
+    assert vehicoule.sdk.text.to_lower_char(0xDE) == 0xFE  // Þ -> þ
+    // × (0xD7) and ÷ (0xF7) are not letters — passthrough.
+    assert vehicoule.sdk.text.to_lower_char(0xD7) == 0xD7
+}
+
+test "to_lower_char folds Latin Extended-A" {
+    assert vehicoule.sdk.text.to_lower_char(0x100) == 0x101  // Ā -> ā
+    assert vehicoule.sdk.text.to_lower_char(0x12E) == 0x12F  // Į -> į
+    assert vehicoule.sdk.text.to_lower_char(0x132) == 0x133  // Ĳ -> ĳ
+    assert vehicoule.sdk.text.to_lower_char(0x139) == 0x13A  // Ĺ -> ĺ
+    assert vehicoule.sdk.text.to_lower_char(0x178) == 0xFF   // Ÿ -> ÿ
+    assert vehicoule.sdk.text.to_lower_char(0x179) == 0x17A  // Ź -> ź
+    // U+0130 (İ) is handled by push_lower as a two-scalar expansion.
+    assert vehicoule.sdk.text.to_lower_char(0x130) == 0x130
+}
+
+test "to_lower_char passes through U+0180 and above unfolded" {
+    // Safe-direction approximation: higher code points are not folded.
+    assert vehicoule.sdk.text.to_lower_char(0x180) == 0x180
+    assert vehicoule.sdk.text.to_lower_char(0x391) == 0x391  // Greek Alpha
+    assert vehicoule.sdk.text.to_lower_char(0x410) == 0x410  // Cyrillic A
+}
+
+// ---- push_lower --------------------------------------------------------------------------
+
+test "push_lower expands U+0130 to two scalars" {
+    let out = std.text.with_capacity(8)
+    vehicoule.sdk.text.push_lower(mut out, 0x130)
+    // i + combining dot above.
+    assert out == "i\u{307}"
+}
+
+test "push_lower single-scalar for normal chars" {
+    let out = std.text.with_capacity(8)
+    vehicoule.sdk.text.push_lower(mut out, 0x41)
+    assert out == "a"
+    vehicoule.sdk.text.push_lower(mut out, 0xC0)
+    assert out == "aà"
+}
+
+// ---- ascii_lower ---------------------------------------------------------------------------
+
+test "ascii_lower lowercases ASCII only" {
+    assert vehicoule.sdk.text.ascii_lower("Bohemian RHAPSODY") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.ascii_lower("ABCxyz019") == "abcxyz019"
+    assert vehicoule.sdk.text.ascii_lower("") == ""
+    assert vehicoule.sdk.text.ascii_lower("already-lower") == "already-lower"
+}
+
+// ---- normalize -------------------------------------------------------------------------------
+
+test "normalize collapses whitespace and lowercases" {
+    assert vehicoule.sdk.text.normalize("  Papa\t Où   T'es  ") == "papa où t'es"
+    assert vehicoule.sdk.text.normalize("Bohemian Rhapsody") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.normalize("STROMAE") == "stromae"
+    assert vehicoule.sdk.text.normalize("") == ""
+    assert vehicoule.sdk.text.normalize("   ") == ""
+    // Latin-1 / Extended-A folding parity with Rust char::to_lowercase.
+    assert vehicoule.sdk.text.normalize("BJÖRK") == "björk"
+    assert vehicoule.sdk.text.normalize("ŠKODA") == "škoda"
+    assert vehicoule.sdk.text.normalize("ŁÓDŹ") == "łódź"
+    assert vehicoule.sdk.text.normalize("Ÿ") == "ÿ"
+}
+
+// ---- credits -----------------------------------------------------------------------------------
+
+test "credits splits all separators without false splits" {
+    assert vec_str_eq(
+        vehicoule.sdk.text.credits("A, B; C/D & E and F feat. G feat H ft. I featuring J with K x L vs. M"),
+        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
+    )
+    assert vec_str_eq(vehicoule.sdk.text.credits("feat. Guest & Main"), ["guest", "main"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("The Stromae Band"), ["the stromae band"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("Stromae"), ["stromae"])
+    // "x" inside a word is not a separator; "vs" without the dot is not either.
+    assert vec_str_eq(vehicoule.sdk.text.credits("xylophone vs magnet"), ["xylophone vs magnet"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("A vs. B"), ["a", "b"])
+}

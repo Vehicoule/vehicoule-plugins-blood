@@ -7,12 +7,14 @@ namespace vehicoule.plugins.ytm
 // mirror the Rust reference at vehicule-plugins/plugins/ytm/src/lib.rs,
 // catalog.rs and web_recovery.rs verbatim.
 //
-// HTTP response size cap: the SDK's `http_request` (sdk/extism.blood) refuses
-// any response body over MAX_HTTP_RESPONSE (2 MiB) by returning .None. Live
-// `FEmusic_moods_and_genres_category` browse responses can exceed 2 MiB; the
-// production fetch wrapper maps that case (and transport failures) to
-// `HttpRes.status == 0`, which `map_ytm_http_error` turns into a clean typed
-// `transient` error — never a crash and never an empty `ok`.
+// HTTP response size cap: the SDK's `http_request_checked` (sdk/extism.blood)
+// refuses any response body over MAX_HTTP_RESPONSE_BYTES (2 MiB) by returning
+// `.Err(.TooLarge(size))`. Live `FEmusic_moods_and_genres_category` browse
+// responses can exceed 2 MiB; the production fetch wrapper maps that case to
+// `HttpRes.status == HTTP_STATUS_TOO_LARGE` (distinct from status 0 for
+// transport failures), which `map_ytm_http_error` turns into a clean typed
+// `transient` / `UPSTREAM_TOO_LARGE` error (or `BROWSE_TOO_LARGE` in
+// catalog.blood) — never a crash and never an empty `ok`.
 
 // ---- URLs -------------------------------------------------------------------
 
@@ -87,10 +89,17 @@ pub const MAX_CONTINUATION_BYTES: u64 = 2048
 pub const MAX_DESC_BYTES: u64 = 4096
 pub const TARGET_ARTWORK_PX: u64 = 1200
 
-/// The SDK/host HTTP response cap (sdk/extism.blood MAX_HTTP_RESPONSE).
-/// Responses over this size are refused by the host and surface as
-/// `HttpRes.status == 0` from the production fetch wrapper.
+/// The SDK/host HTTP response cap (sdk/extism.blood MAX_HTTP_RESPONSE_BYTES).
+/// Responses over this size are refused by the SDK and surface as
+/// `HttpRes.status == HTTP_STATUS_TOO_LARGE` from the production fetch wrapper.
 pub const MAX_HTTP_RESPONSE_BYTES: u64 = 2097152
+
+/// Sentinel `HttpRes.status` indicating the response body exceeded the SDK's
+/// `MAX_HTTP_RESPONSE_BYTES` cap. Distinct from `0` (transport failure) and
+/// from all real HTTP status codes (100..=599). `map_ytm_http_error` maps this
+/// to `transient` / `UPSTREAM_TOO_LARGE`; `innertube_browse` in catalog.blood
+/// maps it to `transient` / `BROWSE_TOO_LARGE`.
+pub const HTTP_STATUS_TOO_LARGE: u64 = 10_000
 
 // ---- Wire output structs ---------------------------------------------------------
 //
@@ -256,10 +265,11 @@ pub struct HttpReq {
 
 /// One incoming HTTP response for the injectable fetch.
 ///
-/// `status == 0` means the host returned no usable response: either a
-/// transport-level failure or the response body exceeded the SDK's
-/// `MAX_HTTP_RESPONSE` (2 MiB) cap. `map_ytm_http_error` maps status 0 to a
-/// clean `transient` error.
+/// `status == 0` means a transport-level failure (the host returned no usable
+/// response). `status == HTTP_STATUS_TOO_LARGE` means the response body
+/// exceeded the SDK's `MAX_HTTP_RESPONSE_BYTES` (2 MiB) cap. `map_ytm_http_error`
+/// maps status 0 to `transient` / `HTTP_TRANSPORT` and `HTTP_STATUS_TOO_LARGE`
+/// to `transient` / `UPSTREAM_TOO_LARGE`.
 pub struct HttpRes {
     pub status: u64
     pub headers_json: str
@@ -356,6 +366,9 @@ pub fn best_thumbnail(c: std.json.Cursor) -> Option<str> {
 }
 
 // ---- Pure helpers --------------------------------------------------------------------
+//
+// `ascii_lower` lives in sdk/text.blood (vehicoule.sdk.text.ascii_lower),
+// shared with the LRCLIB plugin.
 
 /// Parses a duration string like `"3:45"` or `"1:02:03"` into milliseconds.
 /// Returns `.None` for empty input, fewer than 2 components, more than 3
@@ -376,20 +389,6 @@ pub fn parse_duration_ms(text: str) -> Option<u64> {
         total = total * 60 + n
     }
     .Some(total * 1000)
-}
-
-/// ASCII-only lowercase (mirrors Rust's `to_ascii_lowercase`).
-pub fn ascii_lower(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push(std.text.from_scalar((b + 32).to_u32()))
-        } else {
-            out.push(std.text.from_scalar(b.to_u32()))
-        }
-    }
-    out
 }
 
 // ---- Edition hints detection (mirrors the Rust `extract_edition_hints`) ----------
@@ -419,7 +418,7 @@ priv fn ed_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
 }
 
 priv fn ed_has_live_cue(text: str) -> bool {
-    let lower = ascii_lower(text)
+    let lower = vehicoule.sdk.text.ascii_lower(text)
     ed_contains_ascii_word(lower, "live")
         || lower.contains("en vivo")
         || lower.contains("ao vivo")
@@ -442,7 +441,7 @@ priv fn extract_edition_hints(title: str, explicit_badge: bool, is_video: bool, 
     }
     if explicit_badge { hints.explicit = .Some(true) }
     if is_video { hints.music_video = .Some(true) }
-    let lower = ascii_lower(title)
+    let lower = vehicoule.sdk.text.ascii_lower(title)
     if ed_has_live_cue(title) { hints.live = .Some(true) }
     if ed_contains_ascii_word(lower, "remix") || ed_contains_ascii_word(lower, "rmx") { hints.remix = .Some(true) }
     if lower.contains("remaster") { hints.remaster = .Some(true) }
@@ -579,14 +578,19 @@ priv fn retry_after_ms_from(headers_json: str, now_epoch_secs: Option<i64>) -> O
 /// - `404` → `no_match` + `provider_code: "HTTP_404"`
 /// - `410` → `unavailable` + `provider_code: "HTTP_410"`
 /// - `5xx` → `transient` + `provider_code: "HTTP_<status>"` + optional `retry_after_ms`
-/// - `0` (transport failure / response over the 2 MiB SDK cap) → `transient`
-///   + `provider_code: "HTTP_TRANSPORT"`
+/// - `0` (transport failure) → `transient` + `provider_code: "HTTP_TRANSPORT"`
+/// - `HTTP_STATUS_TOO_LARGE` (response over the 2 MiB SDK cap) → `transient`
+///   + `provider_code: "UPSTREAM_TOO_LARGE"`
 /// - anything else → `transient` + `provider_code: "HTTP_<status>"`
 pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_secs: Option<i64>) -> vehicoule.sdk.contract.PluginError {
     let provider_code = "HTTP_$status"
     if status == 0 {
-        return vehicoule.sdk.contract.PluginError.transient("YouTube Music request failed: no usable response (transport error or response over the 2 MiB host cap)")
+        return vehicoule.sdk.contract.PluginError.transient("YouTube Music request failed: transport error (no usable response from host)")
             .with_provider_code("HTTP_TRANSPORT")
+    }
+    if status == HTTP_STATUS_TOO_LARGE {
+        return vehicoule.sdk.contract.PluginError.transient("YouTube Music response exceeded the 2 MiB host cap")
+            .with_provider_code("UPSTREAM_TOO_LARGE")
     }
     let detail = "YouTube Music returned HTTP $status"
     let retry_after = retry_after_ms_from(headers_json, now_epoch_secs)
@@ -613,40 +617,55 @@ pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_s
 
 /// Issues one Innertube POST through the host. Builds the `http_request` meta
 /// JSON from the URL and headers, sends `body_json` as the request body, and
-/// returns the raw `HttpRes`. Returns `HttpRes.status == 0` when the host
-/// returns no usable response (transport failure or response over the SDK's
-/// 2 MiB `MAX_HTTP_RESPONSE` cap).
+/// returns the raw `HttpRes`.
+///
+/// Returns `HttpRes.status == 0` on transport failure (host returned no usable
+/// response) and `HttpRes.status == HTTP_STATUS_TOO_LARGE` when the response
+/// body exceeded the SDK's 2 MiB `MAX_HTTP_RESPONSE_BYTES` cap. Callers
+/// distinguish the two via `map_ytm_http_error` (`HTTP_TRANSPORT` vs
+/// `UPSTREAM_TOO_LARGE`).
 pub fn innertube_post_json(url: str, headers_json: str, body_json: str) -> HttpRes needs { vehicoule.sdk.extism.Host } {
     let meta = "{\"url\":\"$url\",\"method\":\"POST\",\"headers\":$headers_json}"
     let body_bytes = std.bytes.of_str(body_json)
-    let resp_opt = vehicoule.sdk.extism.http_request(meta, body_bytes.view_of())
-    match resp_opt {
-        .Some(resp) => HttpRes {
+    let outcome = vehicoule.sdk.extism.http_request_checked(meta, body_bytes.view_of(), vehicoule.sdk.extism.MAX_HTTP_RESPONSE_BYTES)
+    match outcome {
+        .Response(resp) => HttpRes {
             status: resp.status.to_u64(),
             headers_json: resp.headers_json,
             body: resp.body,
         }
-        .None => HttpRes {
+        .Transport => HttpRes {
             status: 0,
+            headers_json: "{}",
+            body: Vec.new<u8>(),
+        }
+        .TooLarge(_) => HttpRes {
+            status: HTTP_STATUS_TOO_LARGE,
             headers_json: "{}",
             body: Vec.new<u8>(),
         }
     }
 }
 
-/// Issues one GET through the host (used for `/sw.js_data`). Same status-0
-/// convention as `innertube_post_json`.
+/// Issues one GET through the host (used for `/sw.js_data`). Same status
+/// convention as `innertube_post_json`: 0 for transport failure,
+/// `HTTP_STATUS_TOO_LARGE` for oversized responses.
 pub fn innertube_get(url: str, headers_json: str) -> HttpRes needs { vehicoule.sdk.extism.Host } {
     let meta = "{\"url\":\"$url\",\"method\":\"GET\",\"headers\":$headers_json}"
-    let resp_opt = vehicoule.sdk.extism.http_request(meta, [])
-    match resp_opt {
-        .Some(resp) => HttpRes {
+    let outcome = vehicoule.sdk.extism.http_request_checked(meta, [], vehicoule.sdk.extism.MAX_HTTP_RESPONSE_BYTES)
+    match outcome {
+        .Response(resp) => HttpRes {
             status: resp.status.to_u64(),
             headers_json: resp.headers_json,
             body: resp.body,
         }
-        .None => HttpRes {
+        .Transport => HttpRes {
             status: 0,
+            headers_json: "{}",
+            body: Vec.new<u8>(),
+        }
+        .TooLarge(_) => HttpRes {
+            status: HTTP_STATUS_TOO_LARGE,
             headers_json: "{}",
             body: Vec.new<u8>(),
         }

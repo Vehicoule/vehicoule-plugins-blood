@@ -81,29 +81,29 @@ priv fn invoke_json(input: str) -> str {
 // ---- normalize and credits ----------------------------------------------------------
 
 test "normalize collapses whitespace and lowercases" {
-    assert normalize("  Papa\t Où   T'es  ") == "papa où t'es"
-    assert normalize("Bohemian Rhapsody") == "bohemian rhapsody"
-    assert normalize("STROMAE") == "stromae"
-    assert normalize("") == ""
-    assert normalize("   ") == ""
+    assert vehicoule.sdk.text.normalize("  Papa\t Où   T'es  ") == "papa où t'es"
+    assert vehicoule.sdk.text.normalize("Bohemian Rhapsody") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.normalize("STROMAE") == "stromae"
+    assert vehicoule.sdk.text.normalize("") == ""
+    assert vehicoule.sdk.text.normalize("   ") == ""
     // Latin-1 / Extended-A folding parity with Rust char::to_lowercase.
-    assert normalize("BJÖRK") == "björk"
-    assert normalize("ŠKODA") == "škoda"
-    assert normalize("ŁÓDŹ") == "łódź"
-    assert normalize("Ÿ") == "ÿ"
+    assert vehicoule.sdk.text.normalize("BJÖRK") == "björk"
+    assert vehicoule.sdk.text.normalize("ŠKODA") == "škoda"
+    assert vehicoule.sdk.text.normalize("ŁÓDŹ") == "łódź"
+    assert vehicoule.sdk.text.normalize("Ÿ") == "ÿ"
 }
 
 test "credits splits all separators without false splits" {
     assert vec_str_eq(
-        credits("A, B; C/D & E and F feat. G feat H ft. I featuring J with K x L vs. M"),
+        vehicoule.sdk.text.credits("A, B; C/D & E and F feat. G feat H ft. I featuring J with K x L vs. M"),
         ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
     )
-    assert vec_str_eq(credits("feat. Guest & Main"), ["guest", "main"])
-    assert vec_str_eq(credits("The Stromae Band"), ["the stromae band"])
-    assert vec_str_eq(credits("Stromae"), ["stromae"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("feat. Guest & Main"), ["guest", "main"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("The Stromae Band"), ["the stromae band"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("Stromae"), ["stromae"])
     // "x" inside a word is not a separator; "vs" without the dot is not either.
-    assert vec_str_eq(credits("xylophone vs magnet"), ["xylophone vs magnet"])
-    assert vec_str_eq(credits("A vs. B"), ["a", "b"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("xylophone vs magnet"), ["xylophone vs magnet"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("A vs. B"), ["a", "b"])
 }
 
 // ---- R1 multi-artist validation ---------------------------------------------------------

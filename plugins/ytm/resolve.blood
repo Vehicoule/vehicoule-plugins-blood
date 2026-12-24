@@ -111,10 +111,10 @@ priv fn resolve_client_context(c: ResolveClient, visitor_data: str) -> str {
 }
 
 /// Parses a `preferredClient` value. The Rust `Client::parse` uppercases
-/// before matching, so acceptance is case-insensitive; `ascii_lower` gives
-/// the same acceptance set. Anything else is `unsupported_format`.
+/// before matching, so acceptance is case-insensitive; `vehicoule.sdk.text.ascii_lower`
+/// gives the same acceptance set. Anything else is `unsupported_format`.
 priv fn resolve_parse_client(name: str) -> Result<ResolveClient, vehicoule.sdk.contract.PluginError> {
-    let lowered = ascii_lower(name)
+    let lowered = vehicoule.sdk.text.ascii_lower(name)
     if lowered == "visionos" { return .Ok(.VisionOs) }
     if lowered == "android_vr" { return .Ok(.AndroidVr) }
     .Err(vehicoule.sdk.contract.PluginError.unsupported("Unsupported preferredClient; expected VISIONOS or ANDROID_VR"))

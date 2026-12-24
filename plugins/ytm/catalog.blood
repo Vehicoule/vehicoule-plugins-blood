@@ -16,9 +16,11 @@ namespace vehicoule.plugins.ytm
 //
 // HTTP response size cap: browse responses over MAX_BROWSE_RESPONSE_BYTES
 // (1 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". Responses over
-// the SDK's 2 MiB host cap surface as `HttpRes.status == 0` from the
-// production fetch wrapper, which `map_ytm_http_error` maps to `transient` /
-// "HTTP_TRANSPORT". Never a crash, never an empty ok.
+// the SDK's 2 MiB host cap surface as `HttpRes.status == HTTP_STATUS_TOO_LARGE`
+// from the production fetch wrapper, which `innertube_browse` maps to
+// `transient` / "BROWSE_TOO_LARGE" (distinct from the generic
+// `UPSTREAM_TOO_LARGE` that `map_ytm_http_error` produces for non-catalog
+// operations). Never a crash, never an empty ok.
 
 // ---- Wire output types ---------------------------------------------------------
 //
@@ -573,7 +575,7 @@ priv fn is_separator_or_label(text: str) -> bool {
 }
 
 priv fn looks_like_stats(text: str) -> bool {
-    let lower = ascii_lower(text)
+    let lower = vehicoule.sdk.text.ascii_lower(text)
     lower.contains("plays") || lower.contains("views") || lower.contains("monthly")
         || lower.contains("listeners") || lower.contains("subscribers")
 }
@@ -970,7 +972,7 @@ priv fn parse_track_count(c: std.json.Cursor) -> Option<u64> {
             let .Some(si) = space_idx else { continue }
             let first = trimmed[0..si].clone()
             let rest = trimmed[(si + 1)..].trim()
-            let rest_lower = ascii_lower(rest)
+            let rest_lower = vehicoule.sdk.text.ascii_lower(rest)
             if rest_lower.is_empty() || rest_lower.contains("view") || rest_lower.contains("play")
                 || rest_lower.contains("hour") || rest_lower.contains("min") || rest_lower.contains("sec")
                 || rest_lower.contains("hr") || rest_lower.contains("subscriber") || rest_lower.contains("listener")
@@ -1919,6 +1921,13 @@ priv fn innertube_browse(fetch: HttpReq -> HttpRes, browse_id: Option<str>, cont
     let headers_json = build_browse_headers_json()
     let req = HttpReq { url: BROWSE_URL, method: "POST", headers_json: headers_json, body: std.bytes.of_str(body_json) }
     let res = fetch(req)
+    // The SDK's 2 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the production
+    // fetch wrapper; map it to BROWSE_TOO_LARGE (not the generic UPSTREAM_TOO_LARGE
+    // that map_ytm_http_error would produce) so catalog browse failures are
+    // debuggable distinctly from search/resolve failures.
+    if res.status == HTTP_STATUS_TOO_LARGE {
+        return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 2 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))
+    }
     if res.status < 200 || res.status >= 300 {
         return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
     }

@@ -173,6 +173,18 @@ test "catalogHome status 0 returns transient HTTP_TRANSPORT" {
     assert cat_test_code_of(result) == "HTTP_TRANSPORT"
 }
 
+test "catalogHome HTTP_STATUS_TOO_LARGE returns transient BROWSE_TOO_LARGE" {
+    // R8: the SDK's 2 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the
+    // production fetch wrapper; innertube_browse maps it to BROWSE_TOO_LARGE
+    // (not the generic UPSTREAM_TOO_LARGE from map_ytm_http_error).
+    let result = handle_catalog_home("{}", .None, .None, { _req =>
+        HttpRes { status: HTTP_STATUS_TOO_LARGE, headers_json: "{}", body: Vec.new<u8>() }
+    })
+    assert result.is_err()
+    assert cat_test_err_code(result) == vehicoule.sdk.contract.ErrorCode.Transient
+    assert cat_test_code_of(result) == "BROWSE_TOO_LARGE"
+}
+
 // ---- catalogAlbum tests ------------------------------------------------------------------
 
 test "catalogAlbum parses responsive header and tracks" {

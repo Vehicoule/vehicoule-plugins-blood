@@ -262,7 +262,7 @@ priv fn cand_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
 }
 
 priv fn cand_has_live_cue(text: str) -> bool {
-    let lower = ascii_lower(text)
+    let lower = vehicoule.sdk.text.ascii_lower(text)
     cand_contains_ascii_word(lower, "live")
         || lower.contains("en vivo")
         || lower.contains("ao vivo")
@@ -273,7 +273,7 @@ priv fn cand_has_live_cue(text: str) -> bool {
 }
 
 priv fn cand_is_karaoke_or_cover_text(text: str) -> bool {
-    let lower = ascii_lower(text)
+    let lower = vehicoule.sdk.text.ascii_lower(text)
     lower.contains("karaoke")
         || lower.contains("originally performed by")
         || lower.contains("in the style of")

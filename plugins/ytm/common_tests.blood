@@ -12,7 +12,7 @@ namespace vehicoule.plugins.ytm
 // - extract_visitor_data_from_sw_js ([0][2][0][0][13] path, )]}' prefix,
 //   ascii-graphic validation, size cap)
 // - map_ytm_http_error (429 + Retry-After, 503, 403, 404, 400, 401, 410,
-//   transport/status 0, 2 MiB cap documentation)
+//   transport/status 0, HTTP_STATUS_TOO_LARGE sentinel → UPSTREAM_TOO_LARGE)
 // - should_refresh_visitor (R2: cached + LOGIN_REQUIRED/HTTP_400/HTTP_403
 //   only, at most once)
 // - JSON serialization omitting None fields (canonical JSON profile)
@@ -192,11 +192,19 @@ test "map_ytm_http_error 410 unavailable" {
 }
 
 test "map_ytm_http_error status 0 transport failure" {
-    // Status 0 = host returned no usable response (transport failure or
-    // response over the SDK's 2 MiB MAX_HTTP_RESPONSE cap).
+    // Status 0 = transport failure (host returned no usable response).
     let err = map_ytm_http_error(0, "{}", "", .None)
     assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
     assert err.provider_code == .Some("HTTP_TRANSPORT")
+}
+
+test "map_ytm_http_error HTTP_STATUS_TOO_LARGE -> UPSTREAM_TOO_LARGE" {
+    // HTTP_STATUS_TOO_LARGE = response body exceeded the SDK's 2 MiB cap.
+    // Distinct from status 0 (transport failure) — this is the R8 distinction.
+    let err = map_ytm_http_error(HTTP_STATUS_TOO_LARGE, "{}", "", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("UPSTREAM_TOO_LARGE")
+    assert err.retry_after_ms is .None
 }
 
 test "map_ytm_http_error 500 with Retry-After IMF-fixdate" {
@@ -414,10 +422,10 @@ test "CatalogShelf serializes items and buttons" {
 // ---- ascii_lower, url_encode, json_escape ------------------------------------------------
 
 test "ascii_lower lowercases ASCII only" {
-    assert ascii_lower("Bohemian RHAPSODY") == "bohemian rhapsody"
-    assert ascii_lower("ABCxyz019") == "abcxyz019"
-    assert ascii_lower("") == ""
-    assert ascii_lower("already-lower") == "already-lower"
+    assert vehicoule.sdk.text.ascii_lower("Bohemian RHAPSODY") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.ascii_lower("ABCxyz019") == "abcxyz019"
+    assert vehicoule.sdk.text.ascii_lower("") == ""
+    assert vehicoule.sdk.text.ascii_lower("already-lower") == "already-lower"
 }
 
 test "url_encode matches the Rust reference" {
