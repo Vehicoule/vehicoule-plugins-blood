@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the LRCLIB Blood plugin (org.vehicoule.lrclib v0.3.0) to
+# Build the LRCLIB Blood plugin (org.vehicoule.lrclib v0.3.1) to
 # wasm32-unknown-unknown and verify the wasmi conformance runner's preflight
 # constraints against the produced module.
 #

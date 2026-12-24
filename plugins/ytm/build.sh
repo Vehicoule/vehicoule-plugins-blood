@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the YTM Blood plugin (org.vehicoule.ytm v0.4.1) to
+# Build the YTM Blood plugin (org.vehicoule.ytm v0.5.0) to
 # wasm32-unknown-unknown and verify the wasmi conformance runner's preflight
 # constraints against the produced module.
 #

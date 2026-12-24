@@ -297,7 +297,7 @@ test "recorded.json exchange URLs are reproduced exactly" {
 }
 
 test "request meta carries method, User-Agent and Accept" {
-    assert request_meta_json("https://lrclib.net/api/get?track_name=Time") == "{\"url\":\"https://lrclib.net/api/get?track_name=Time\",\"method\":\"GET\",\"headers\":{\"User-Agent\":\"Vehicoule-LRCLIB/0.3.0 (Vehicoule)\",\"Accept\":\"application/json\"}}"
+    assert request_meta_json("https://lrclib.net/api/get?track_name=Time") == "{\"url\":\"https://lrclib.net/api/get?track_name=Time\",\"method\":\"GET\",\"headers\":{\"User-Agent\":\"Vehicoule-LRCLIB/0.3.1 (Vehicoule)\",\"Accept\":\"application/json\"}}"
 }
 
 test "duration seconds rounding matches the Rust reference" {
@@ -571,7 +571,7 @@ test "invoke dispatches manifest and rejects bad inputs before networking" {
     let m = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":{}}")
     assert m.contains("\"ok\":true")
     assert m.contains("\"id\":\"org.vehicoule.lrclib\"")
-    assert m.contains("\"version\":\"0.3.0\"")
+    assert m.contains("\"version\":\"0.3.1\"")
     assert m.contains("\"contractVersion\":\"1.0\"")
     assert m.contains("\"httpAllowlist\":[\"lrclib.net\"]")
     assert !m.contains("unexpected network call")

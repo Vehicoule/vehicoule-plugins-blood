@@ -1,6 +1,6 @@
 namespace vehicoule.plugins.lrclib
 
-// Blood port of org.vehicoule.lrclib v0.3.0 (Contract 1.0, capability "lyrics"),
+// Blood port of org.vehicoule.lrclib v0.3.1 (Contract 1.0, capability "lyrics"),
 // mirroring vehicule-plugins/plugins/lrclib/src/lib.rs on top of sdk/.
 //
 // Intentional fixes vs the Rust reference (tracked in the root README.md):
@@ -25,9 +25,9 @@ namespace vehicoule.plugins.lrclib
 // ---- Constants -----------------------------------------------------------------
 
 /// Embedded manifest, mirroring vehicule-plugins/plugins/lrclib/manifest.json.
-priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.lrclib\",\"name\":\"LRCLIB Lyrics\",\"version\":\"0.3.0\",\"description\":\"Plain and time-synced LRC lyrics from LRCLIB matched on title, artist, album, and duration (±2 s).\",\"license\":\"MIT\",\"contractVersion\":\"1.0\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"lyrics\"],\"httpAllowlist\":[\"lrclib.net\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
+priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.lrclib\",\"name\":\"LRCLIB Lyrics\",\"version\":\"0.3.1\",\"description\":\"Plain and time-synced LRC lyrics from LRCLIB matched on title, artist, album, and duration (±2 s).\",\"license\":\"MIT\",\"contractVersion\":\"1.0\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"lyrics\"],\"httpAllowlist\":[\"lrclib.net\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
 
-priv const USER_AGENT: str = "Vehicoule-LRCLIB/0.3.0 (Vehicoule)"
+priv const USER_AGENT: str = "Vehicoule-LRCLIB/0.3.1 (Vehicoule)"
 
 /// Maximum duration delta between the requested track and the returned record (±2 s).
 priv const MAX_DURATION_DELTA_MS: u64 = 2_000

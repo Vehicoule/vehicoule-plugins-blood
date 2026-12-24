@@ -1,6 +1,6 @@
 namespace vehicoule.plugins.ytm
 
-// Blood port of org.vehicoule.ytm v0.4.1 (Contract 1.0/1.1/1.2), mirroring
+// Blood port of org.vehicoule.ytm v0.5.0 (Contract 1.0/1.1/1.2), mirroring
 // vehicule-plugins/plugins/ytm/src/lib.rs on top of sdk/ and the Wave 2
 // modules (common.blood, search.blood, resolve.blood, catalog.blood,
 // candidates.blood, web_recovery.blood).
@@ -77,7 +77,7 @@ priv fn save_visitor_state(visitor: VisitorState) needs { YtmState } {
 /// Embedded manifest, mirroring vehicule-plugins/plugins/ytm/manifest.json
 /// extended per contract/EXPLORE-1.2.md §2.3 (wire 1.2: contractVersion
 /// "1.2", capabilities + "catalog-explore").
-priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.ytm\",\"name\":\"YouTube Music\",\"version\":\"0.4.1\",\"description\":\"YouTube Music catalog browsing, playback candidates, stream resolution (visionOS / android_vr), and lyric-line search.\",\"license\":\"MIT\",\"contractVersion\":\"1.2\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"candidates\",\"resolve-stream\",\"lyrics-search\",\"search\",\"catalog\",\"catalog-explore\"],\"httpAllowlist\":[\"*.youtube.com\",\"*.googlevideo.com\",\"lh3.googleusercontent.com\",\"yt3.googleusercontent.com\",\"yt3.ggpht.com\",\"*.ytimg.com\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
+priv const MANIFEST_JSON: str = "{\"id\":\"org.vehicoule.ytm\",\"name\":\"YouTube Music\",\"version\":\"0.5.0\",\"description\":\"YouTube Music catalog browsing, playback candidates, stream resolution (visionOS / android_vr), and lyric-line search.\",\"license\":\"MIT\",\"contractVersion\":\"1.2\",\"minHostVersion\":\"0.1.0\",\"universes\":[\"music\"],\"capabilities\":[\"candidates\",\"resolve-stream\",\"lyrics-search\",\"search\",\"catalog\",\"catalog-explore\"],\"httpAllowlist\":[\"*.youtube.com\",\"*.googlevideo.com\",\"lh3.googleusercontent.com\",\"yt3.googleusercontent.com\",\"yt3.ggpht.com\",\"*.ytimg.com\"],\"requiredHostImports\":[\"extism:host/env/alloc\",\"extism:host/env/free\",\"extism:host/env/length\",\"extism:host/env/length_unsafe\",\"extism:host/env/load_u8\",\"extism:host/env/load_u64\",\"extism:host/env/store_u8\",\"extism:host/env/store_u64\",\"extism:host/env/input_length\",\"extism:host/env/input_load_u8\",\"extism:host/env/input_load_u64\",\"extism:host/env/output_set\",\"extism:host/env/error_set\",\"extism:host/env/http_request\",\"extism:host/env/http_status_code\",\"extism:host/env/http_headers\"]}"
 
 /// Wire-version ceiling: dispatch_minor accepts 1.0 / 1.1 / 1.2.
 priv const MAX_MINOR: u64 = vehicoule.sdk.contract.CONTRACT_MINOR_1_2
