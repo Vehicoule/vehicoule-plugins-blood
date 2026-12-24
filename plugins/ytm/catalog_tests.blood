@@ -394,7 +394,15 @@ test "catalogMoodsGenres malformed 200 returns transient BROWSE_MALFORMED" {
 
 test "catalogCategory parses musicHeaderRenderer title and carousels" {
     let input = "{\"params\":\"ggMABg\"}"
-    let result = handle_catalog_category(input, .None, .None, { req => cat_test_fetch_category(req) })
+    let request = std.text.with_capacity(512)
+    let result = handle_catalog_category(input, .None, .None, { req =>
+        request.push(std.text.from_utf8_lossy(req.body.view_of()))
+        request.push(req.headers_json)
+        cat_test_fetch_category(req)
+    })
+    assert request.contains("\"browseId\":\"FEmusic_moods_and_genres_category\"")
+    assert request.contains("\"params\":\"ggMABg\"")
+    assert request.contains("X-Goog-FieldMask")
     assert result.is_ok()
     let .Ok(json) = result else { return }
     assert json.contains("\"title\":\"Chill\"")
@@ -563,4 +571,152 @@ test "parse_playlist_input accepts RDAMPL RDAMVM UU LL FL prefixes" {
 test "MAX_HTTP_RESPONSE_BYTES is 4 MiB" {
     assert MAX_HTTP_RESPONSE_BYTES == 4194304
     assert vehicoule.sdk.extism.MAX_HTTP_RESPONSE_BYTES == 4194304
+}
+
+// ---- Regression: catalog browse size ceiling (Wave 2C follow-up) -----------------
+//
+// Live-verified category responses (FEmusic_moods_and_genres_category) reach
+// ~2.7 MiB because they carry many carousel shelves with 50-110 items each.
+// The shared MAX_BROWSE_RESPONSE_BYTES (1 MiB) in common.blood rejected these
+// outright with BROWSE_TOO_LARGE, surfacing as empty category shelves in the
+// product UI. catalog.blood now enforces CAT_MAX_BROWSE_BYTES (3 MiB), which
+// sits above the largest observed response while staying under the SDK's
+// 4 MiB MAX_HTTP_RESPONSE_BYTES host cap.
+
+test "CAT_MAX_BROWSE_BYTES is 3 MiB, above live category responses, below SDK cap" {
+    assert CAT_MAX_BROWSE_BYTES == 3145728
+    // Largest live-verified category response: browse_genre_pop_fr.json at
+    // 2,711,811 bytes. The ceiling must accommodate it with headroom.
+    assert CAT_MAX_BROWSE_BYTES > 2711811
+    // Must stay under the SDK's 4 MiB host cap so innertube_browse's
+    // MAX_HTTP_RESPONSE_BYTES check remains the outer bound.
+    assert CAT_MAX_BROWSE_BYTES < MAX_HTTP_RESPONSE_BYTES
+    // The old shared 1 MiB ceiling is what caused the empty-shelves bug.
+    assert CAT_MAX_BROWSE_BYTES > MAX_BROWSE_RESPONSE_BYTES
+}
+
+test "catalogHome rejects browse body over CAT_MAX_BROWSE_BYTES with BROWSE_TOO_LARGE" {
+    // Build a body one byte over the ceiling inside the closure (Blood
+    // closures cannot capture environment). Content is irrelevant: the size
+    // check in decode_browse_response fires before JSON parsing.
+    let result = handle_catalog_home("{}", .None, .None, { _req =>
+        let oversized = std.text.repeat("a", CAT_MAX_BROWSE_BYTES + 1)
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(oversized) }
+    })
+    assert result.is_err()
+    assert cat_test_err_code(result) == vehicoule.sdk.contract.ErrorCode.Transient
+    assert cat_test_code_of(result) == "BROWSE_TOO_LARGE"
+}
+
+test "catalogHome accepts browse body at CAT_MAX_BROWSE_BYTES boundary" {
+    // A valid JSON body padded to exactly CAT_MAX_BROWSE_BYTES, built inside
+    // the closure. The size check is `>` (strictly greater), so a body at
+    // exactly the ceiling passes the size gate and reaches JSON parsing,
+    // which then fails with BROWSE_MALFORMED (empty tabs array) — proving
+    // the size ceiling itself did not reject the body.
+    let result = handle_catalog_home("{}", .None, .None, { _req =>
+        let prefix = "{\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[]},\"pad\":\""
+        let suffix = "\"}}"
+        let pad_len = CAT_MAX_BROWSE_BYTES - prefix.len() - suffix.len()
+        let padding = std.text.repeat("a", pad_len)
+        let body_str = "$prefix$padding$suffix"
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body_str) }
+    })
+    assert result.is_err()
+    assert cat_test_code_of(result) == "BROWSE_MALFORMED"
+}
+
+// ---- Regression: next_field dispatch in carousel/shelf/grid parsing ---------------
+//
+// parse_carousel_contents, parse_music_shelf_contents and parse_grid_shelf
+// previously dispatched on the entry renderer type via up to three sequential
+// obj_field (get_field) calls on the same cursor. get_field validates and
+// skips the entire value of every preceding non-matching key per RFC 8259;
+// on a large musicResponsiveListItemRenderer value that skip dominated parse
+// time (the Explore parse overhead). The fix reads the entry's single key
+// via next_field + Field.key_eq, which yields the key and value cursor in
+// one pass without skipping the value on a mismatch. These tests prove the
+// dispatch still routes every renderer type correctly.
+
+priv const CAT_TEST_FIXTURE_MIXED_CAROUSEL: str = "{\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicCarouselShelfRenderer\":{\"header\":{\"musicCarouselShelfBasicHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Mixed\"}]}}},\"contents\":[{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"Album A\"}]},\"subtitle\":{\"runs\":[{\"text\":\"Artist A\"}]},\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"MPREb_albumA1\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}}},{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"dQw4w9WgXcQ\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Track B\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist B\"}]}}}]}},{\"musicNavigationButtonRenderer\":{\"buttonText\":{\"runs\":[{\"text\":\"Chill\"}]},\"solid\":{\"leftStripeColor\":4286578816},\"clickCommand\":{\"browseEndpoint\":{\"browseId\":\"FEmusic_moods_and_genres_category\",\"params\":\"ggMABg\"}}}}]}}]}}}}]}}}"
+
+test "parse_carousel_contents dispatches all three renderer types via next_field" {
+    let bytes = std.bytes.of_str(CAT_TEST_FIXTURE_MIXED_CAROUSEL)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(contents) = obj_field(cursor, "contents") else { assert false; return }
+    let .Some(section_list) = find_section_list(contents) else { assert false; return }
+    let .Some(contents_arr) = obj_field(section_list, "contents") else { assert false; return }
+    let first = arr_at(contents_arr, 0)
+    let .Some(section) = first else { assert false; return }
+    let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else { assert false; return }
+    let shelf = parse_carousel_shelf(carousel)
+    let .Some(s) = shelf else { assert false; return }
+    // All three entry types must be routed: 2 items + 1 button.
+    assert s.title == "Mixed"
+    assert s.items.len() == 2
+    assert s.buttons.len() == 1
+    // Verify each item landed with the right kind.
+    assert s.items[0].kind == "album"
+    assert s.items[0].id == "MPREb_albumA1"
+    assert s.items[1].kind == "track"
+    assert s.items[1].id == "dQw4w9WgXcQ"
+    // Verify the nav button landed with label, color, browse_id and params.
+    assert s.buttons[0].label == "Chill"
+    assert s.buttons[0].color_argb is .Some(4286578816)
+    assert s.buttons[0].browse_id == "FEmusic_moods_and_genres_category"
+    assert s.buttons[0].params is .Some("ggMABg")
+}
+
+test "parse_carousel_contents skips unknown renderer keys without error" {
+    // An entry with an unrecognized renderer key must be skipped cleanly,
+    // not abort the shelf or trap.
+    let fixture = "{\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicCarouselShelfRenderer\":{\"header\":{\"musicCarouselShelfBasicHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"S\"}]}}},\"contents\":[{\"someUnknownRenderer\":{\"foo\":\"bar\"}},{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"A\"}]},\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"MPREb_abc123\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}}}]}}]}}}}]}}}"
+    let bytes = std.bytes.of_str(fixture)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(contents) = obj_field(cursor, "contents") else { assert false; return }
+    let .Some(section_list) = find_section_list(contents) else { assert false; return }
+    let .Some(contents_arr) = obj_field(section_list, "contents") else { assert false; return }
+    let first = arr_at(contents_arr, 0)
+    let .Some(section) = first else { assert false; return }
+    let .Some(carousel) = obj_field(section, "musicCarouselShelfRenderer") else { assert false; return }
+    let shelf = parse_carousel_shelf(carousel)
+    let .Some(s) = shelf else { assert false; return }
+    // Unknown entry skipped, known entry parsed.
+    assert s.items.len() == 1
+    assert s.items[0].id == "MPREb_abc123"
+    assert s.buttons.len() == 0
+}
+
+test "parse_grid_shelf dispatches nav buttons via next_field and skips unknown keys" {
+    let fixture = "{\"items\":[{\"someOtherRenderer\":{\"x\":1}},{\"musicNavigationButtonRenderer\":{\"buttonText\":{\"runs\":[{\"text\":\"Pop\"}]},\"solid\":{\"leftStripeColor\":4289331455},\"clickCommand\":{\"browseEndpoint\":{\"browseId\":\"FEmusic_moods_and_genres_category\",\"params\":\"ggMAEQ\"}}}}]}"
+    let bytes = std.bytes.of_str(fixture)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let shelf = parse_grid_shelf(cursor, "Genres")
+    let .Some(s) = shelf else { assert false; return }
+    assert s.title == "Genres"
+    assert s.buttons.len() == 1
+    assert s.buttons[0].label == "Pop"
+    assert s.buttons[0].browse_id == "FEmusic_moods_and_genres_category"
+    assert s.items.len() == 0
+}
+
+test "playlist reads the primary tab header beside a secondary shelf" {
+    let body = std.bytes.of_str("{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicResponsiveHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Test list\"}]}}}]}}}}],\"secondaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"musicPlaylistShelfRenderer\":{\"contents\":[]}}]}}}}}")
+    let result = parse_catalog_playlist_response(body, "VLPLtest", false)
+    assert result.is_ok()
+    let .Ok(page) = result else { return }
+    assert page.title == "Test list"
+}
+
+test "browse masks preserve collection identities and stay scoped to their pages" {
+    let list = build_browse_headers_json(.Some("VLPLsample"))
+    assert list.contains("playlistItemData.videoId")
+    assert list.contains("continuationItemRenderer")
+    assert list.contains("musicPlaylistShelfRenderer")
+    assert list.contains("browseEndpoint(browseId,")
+    let discovery = build_browse_headers_json(.Some(EXPLORE_BROWSE_ID))
+    assert discovery.contains("musicTwoRowItemRenderer")
+    assert discovery.contains("musicNavigationButtonRenderer")
+    assert !build_browse_headers_json(.Some(MOODS_GENRES_BROWSE_ID)).contains("X-Goog-FieldMask")
+    assert !build_browse_headers_json(.None).contains("X-Goog-FieldMask")
 }

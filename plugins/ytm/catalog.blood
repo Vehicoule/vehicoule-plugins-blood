@@ -14,13 +14,25 @@ namespace vehicoule.plugins.ytm
 // common.blood foundation types (CatalogItemRef, CatalogNavButton,
 // CatalogShelf, EditionHints) plus the CatalogTrack type defined here.
 //
-// HTTP response size cap: browse responses over MAX_BROWSE_RESPONSE_BYTES
-// (1 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". Responses over
-// the SDK's 4 MiB host cap surface as `HttpRes.status == HTTP_STATUS_TOO_LARGE`
-// from the production fetch wrapper, which `innertube_browse` maps to
-// `transient` / "BROWSE_TOO_LARGE" (distinct from the generic
-// `UPSTREAM_TOO_LARGE` that `map_ytm_http_error` produces for non-catalog
-// operations). Never a crash, never an empty ok.
+// HTTP response size cap: browse responses over CAT_MAX_BROWSE_BYTES
+// (3 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". The 3 MiB
+// catalog-specific ceiling sits above the largest live-verified category
+// response (~2.7 MiB for moods/genres shelves with many carousels) while
+// staying under the SDK's 4 MiB host cap (MAX_HTTP_RESPONSE_BYTES). The
+// shared MAX_BROWSE_RESPONSE_BYTES (1 MiB) in common.blood remains as the
+// default for other browse surfaces; catalog raises it here because category
+// pages legitimately exceed 1 MiB. Responses over the SDK's 4 MiB host cap
+// surface as `HttpRes.status == HTTP_STATUS_TOO_LARGE` from the production
+// fetch wrapper, which `innertube_browse` maps to `transient` /
+// "BROWSE_TOO_LARGE" (distinct from the generic `UPSTREAM_TOO_LARGE` that
+// `map_ytm_http_error` produces for non-catalog operations). Never a crash,
+// never an empty ok.
+
+/// Catalog-specific browse response ceiling (3 MiB). Raised from the shared
+/// 1 MiB `MAX_BROWSE_RESPONSE_BYTES` because live category responses
+/// (moods/genres with many carousel shelves) reach ~2.7 MiB. Still bounded
+/// well under the SDK's 4 MiB `MAX_HTTP_RESPONSE_BYTES` host cap.
+priv const CAT_MAX_BROWSE_BYTES: u64 = 3145728
 
 // ---- Wire output types ---------------------------------------------------------
 //
@@ -1067,19 +1079,26 @@ priv fn parse_carousel_contents(c: std.json.Cursor, title: str, shelf_id: Option
     while scanning {
         let next = contents.next_elem() catch { std.json.Bad { .. } => break }
         if next is .Some(entry) {
-            let .Some(two_row) = obj_field(entry, "musicTwoRowItemRenderer") else {
-                let .Some(list_item) = obj_field(entry, "musicResponsiveListItemRenderer") else {
-                    let .Some(nav_btn) = obj_field(entry, "musicNavigationButtonRenderer") else { continue }
-                    let btn = parse_nav_button(nav_btn)
-                    if btn is .Some(b) { buttons.push(b) }
-                    continue
-                }
-                let item = parse_list_item_ref(list_item)
+            // Dispatch on the entry's single renderer key via next_field +
+            // key_eq. Each carousel entry object has exactly one key (the
+            // renderer type). get_field validates and skips the entire value
+            // of every preceding non-matching key per RFC 8259; on a large
+            // musicResponsiveListItemRenderer value that skip dominates parse
+            // time. next_field yields the key and a value cursor in one pass
+            // without skipping the value on a key mismatch.
+            let entry_local = entry
+            let field_opt = entry_local.next_field() catch { std.json.Bad { .. } => continue }
+            let .Some(field) = field_opt else { continue }
+            if field.key_eq("musicTwoRowItemRenderer") {
+                let item = parse_two_row_item(field.value)
                 if item is .Some(it) { items.push(it) }
-                continue
+            } else if field.key_eq("musicResponsiveListItemRenderer") {
+                let item = parse_list_item_ref(field.value)
+                if item is .Some(it) { items.push(it) }
+            } else if field.key_eq("musicNavigationButtonRenderer") {
+                let btn = parse_nav_button(field.value)
+                if btn is .Some(b) { buttons.push(b) }
             }
-            let item = parse_two_row_item(two_row)
-            if item is .Some(it) { items.push(it) }
         } else { scanning = false }
     }
     if items.is_empty() && buttons.is_empty() { return .None }
@@ -1108,14 +1127,19 @@ priv fn parse_music_shelf_contents(c: std.json.Cursor, title: str, shelf_id: Opt
     while scanning {
         let next = contents.next_elem() catch { std.json.Bad { .. } => break }
         if next is .Some(entry) {
-            let .Some(list_item) = obj_field(entry, "musicResponsiveListItemRenderer") else {
-                let .Some(two_row) = obj_field(entry, "musicTwoRowItemRenderer") else { continue }
-                let item = parse_two_row_item(two_row)
+            // Same next_field dispatch as parse_carousel_contents: read the
+            // entry's single renderer key without skipping large values on
+            // mismatched get_field lookups.
+            let entry_local = entry
+            let field_opt = entry_local.next_field() catch { std.json.Bad { .. } => continue }
+            let .Some(field) = field_opt else { continue }
+            if field.key_eq("musicResponsiveListItemRenderer") {
+                let item = parse_list_item_ref(field.value)
                 if item is .Some(it) { items.push(it) }
-                continue
+            } else if field.key_eq("musicTwoRowItemRenderer") {
+                let item = parse_two_row_item(field.value)
+                if item is .Some(it) { items.push(it) }
             }
-            let item = parse_list_item_ref(list_item)
-            if item is .Some(it) { items.push(it) }
         } else { scanning = false }
     }
     if items.is_empty() { return .None }
@@ -1157,8 +1181,13 @@ priv fn parse_grid_shelf(c: std.json.Cursor, title: str) -> Option<CatalogShelf>
     while scanning {
         let next = grid_items.next_elem() catch { std.json.Bad { .. } => break }
         if next is .Some(entry) {
-            let .Some(nav_btn) = obj_field(entry, "musicNavigationButtonRenderer") else { continue }
-            let btn = parse_nav_button(nav_btn)
+            // next_field + key_eq avoids get_field's full-value skip when the
+            // entry is not a musicNavigationButtonRenderer.
+            let entry_local = entry
+            let field_opt = entry_local.next_field() catch { std.json.Bad { .. } => continue }
+            let .Some(field) = field_opt else { continue }
+            if !field.key_eq("musicNavigationButtonRenderer") { continue }
+            let btn = parse_nav_button(field.value)
             if btn is .Some(b) { buttons.push(b) }
         } else { scanning = false }
     }
@@ -1204,7 +1233,7 @@ priv fn find_section_list(contents: std.json.Cursor) -> Option<std.json.Cursor> 
 // ---- Browse response decoding ------------------------------------------------------------
 
 priv fn decode_browse_response(body: Vec<u8>) -> Result<std.json.Cursor, vehicoule.sdk.contract.PluginError> {
-    if body.len() > MAX_BROWSE_RESPONSE_BYTES {
+    if body.len() > CAT_MAX_BROWSE_BYTES {
         return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response too large")
             .with_provider_code("BROWSE_TOO_LARGE"))
     }
@@ -1335,24 +1364,27 @@ priv fn parse_album_main(root: std.json.Cursor, provider_id: str, header: Option
     parse_album_with_sections(root, provider_id, header, section_lists)
 }
 
+// Two-column collection pages put the header in the primary tab and
+// the track list in secondaryContents.
+priv fn collection_header(sl: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(rows) = obj_field(sl, "contents") else { return .None }
+    let index: u64 = 0
+    while true {
+        let next = arr_at(rows, index)
+        index += 1
+        let .Some(section) = next else { break }
+        if obj_field(section, "musicResponsiveHeaderRenderer") is .Some(_) { return .Some(section) }
+        if obj_field(section, "musicDetailHeaderRenderer") is .Some(_) { return .Some(section) }
+    }
+    .None
+}
+
 priv fn parse_album_with_sections(root: std.json.Cursor, provider_id: str, header_in: Option<std.json.Cursor>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
     // Find header if not at top level.
     let header = header_in
     if header is .None {
         for si in 0..section_lists.len() {
-            let sl = section_lists[si]
-            let .Some(contents_arr) = obj_field(sl, "contents") else { continue }
-            let idx: u64 = 0
-            while true {
-                let next = arr_at(contents_arr, idx)
-                if next is .None { break }
-                idx += 1
-                let .Some(section) = next else { break }
-                let rh = obj_field(section, "musicResponsiveHeaderRenderer")
-                if rh is .Some(_) { header = .Some(section); break }
-                let dh = obj_field(section, "musicDetailHeaderRenderer")
-                if dh is .Some(_) { header = .Some(section); break }
-            }
+            header = collection_header(section_lists[si])
             if header is .Some(_) { break }
         }
     }
@@ -1656,6 +1688,17 @@ priv fn parse_playlist_shelf_entries(shelf: std.json.Cursor, mut tracks: Vec<Cat
 priv fn parse_playlist_main(root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
     let continuation = continuation_in.clone()
     let header: Option<std.json.Cursor> = obj_field(root, "header")
+    if header is .None && !is_continuation {
+        if obj_field(root, "contents") is .Some(contents) {
+            if obj_field(contents, "twoColumnBrowseResultsRenderer") is .Some(two) {
+                if obj_field(two, "tabs") is .Some(tabs) {
+                    if extract_section_list_from_tabs(tabs) is .Some(sl) {
+                        header = collection_header(sl)
+                    }
+                }
+            }
+        }
+    }
     let header = header
     if header is .Some(h) {
         let .Some(editable) = obj_field(h, "musicEditablePlaylistDetailHeaderRenderer") else { return parse_playlist_with_header(root, provider_id, is_continuation, header, mut tracks, continuation, found) }
@@ -1888,9 +1931,24 @@ priv fn parse_catalog_category_response(body: Vec<u8>) -> Result<CatalogCategory
 
 // ---- HTTP request building ---------------------------------------------------------------------
 
-priv fn build_browse_headers_json() -> str {
+priv const CATEGORY_BROWSE_ID: str = "FEmusic_moods_and_genres_category"
+
+// Only discovery pages have this shape. Exclude menus, tracking data and
+// overlays before the Wasm parser spends its bounded fuel walking each shelf.
+priv const DISCOVERY_MASK: str = "header.musicHeaderRenderer.title,contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(gridRenderer,musicCarouselShelfRenderer(header,contents(musicNavigationButtonRenderer,musicTwoRowItemRenderer(title,subtitle,navigationEndpoint,thumbnailRenderer),musicResponsiveListItemRenderer(flexColumns,playlistItemData,thumbnail,navigationEndpoint))))"
+
+// Keep both header layouts and continuation tokens. A long playlist can
+// otherwise spend most of its budget skipping menus on every track.
+priv const PLAYLIST_MASK: str = "header,contents(singleColumnBrowseResultsRenderer,twoColumnBrowseResultsRenderer(tabs,secondaryContents.sectionListRenderer(continuations,contents(musicShelfRenderer,musicDescriptionShelfRenderer,musicPlaylistShelfRenderer(continuations,contents(continuationItemRenderer,musicResponsiveListItemRenderer(playlistItemData.videoId,flexColumns.musicResponsiveListItemFlexColumnRenderer.text.runs(text,navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs),watchEndpoint(videoId,watchEndpointMusicSupportedConfigs))),fixedColumns.musicResponsiveListItemFixedColumnRenderer.text,index,badges,thumbnail.musicThumbnailRenderer.thumbnail.thumbnails(url,width,height))))))))"
+
+priv fn build_browse_headers_json(browse_id: Option<str>) -> str {
+    let mask = if browse_id == .Some(EXPLORE_BROWSE_ID) || browse_id == .Some(CATEGORY_BROWSE_ID) {
+        ",\"X-Goog-FieldMask\":\"$DISCOVERY_MASK\""
+    } else if (browse_id ?? "").starts_with("VL") {
+        ",\"X-Goog-FieldMask\":\"$PLAYLIST_MASK\""
+    } else { "" }
     let ua_escaped = json_escape(SAFARI_UA)
-    "{\"Content-Type\":\"application/json\",\"Origin\":\"$MUSIC_ORIGIN\",\"X-Youtube-Client-Name\":\"$WEB_REMIX_CLIENT_ID\",\"X-Youtube-Client-Version\":\"$WEB_REMIX_VERSION\",\"User-Agent\":\"$ua_escaped\"}"
+    "{\"Content-Type\":\"application/json\",\"Origin\":\"$MUSIC_ORIGIN\",\"X-Youtube-Client-Name\":\"$WEB_REMIX_CLIENT_ID\",\"X-Youtube-Client-Version\":\"$WEB_REMIX_VERSION\",\"User-Agent\":\"$ua_escaped\"${mask}}"
 }
 
 priv fn build_browse_body(browse_id: Option<str>, continuation: Option<str>, params: Option<str>, visitor_data: Option<str>, hl: str, gl: str) -> str {
@@ -1920,7 +1978,7 @@ priv fn build_browse_body(browse_id: Option<str>, continuation: Option<str>, par
 
 priv fn innertube_browse(fetch: HttpReq -> HttpRes, browse_id: Option<str>, continuation: Option<str>, params: Option<str>, visitor_data: Option<str>, hl: str, gl: str, now_epoch_secs: Option<i64>) -> Result<Vec<u8>, vehicoule.sdk.contract.PluginError> {
     let body_json = build_browse_body(browse_id, continuation, params, visitor_data, hl, gl)
-    let headers_json = build_browse_headers_json()
+    let headers_json = build_browse_headers_json(browse_id)
     let req = HttpReq { url: BROWSE_URL, method: "POST", headers_json: headers_json, body: std.bytes.of_str(body_json) }
     let res = fetch(req)
     // The SDK's 4 MiB cap surfaces as HTTP_STATUS_TOO_LARGE from the production
@@ -2140,7 +2198,7 @@ pub fn handle_catalog_moods_genres(input_json: str, visitor: Option<str>, now_ep
 pub fn handle_catalog_category(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
     let (params, locale) = parse_category_input(input_json)?
     let (hl, gl) = resolve_hl_gl(locale)
-    let body = innertube_browse(fetch, .Some(MOODS_GENRES_BROWSE_ID), .None, .Some(params), visitor, hl, gl, now_epoch_secs)?
+    let body = innertube_browse(fetch, .Some(CATEGORY_BROWSE_ID), .None, .Some(params), visitor, hl, gl, now_epoch_secs)?
     let output = parse_catalog_category_response(body)?
     .Ok(std.json.encode(output))
 }

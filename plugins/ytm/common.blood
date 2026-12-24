@@ -59,7 +59,7 @@ pub const VIDEO_SEARCH_PARAMS: str = "EgWKAQIQAWoKEAMQBBAJEAoQBRAV"
 
 // ---- X-Goog-FieldMask values (verbatim) ----------------------------------------
 
-pub const SEARCH_FIELD_MASK: str = "contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicShelfRenderer.contents.musicResponsiveListItemRenderer(flexColumns.musicResponsiveListItemFlexColumnRenderer.text.runs(text,navigationEndpoint(browseEndpoint.browseEndpointContextSupportedConfigs,watchEndpoint.watchEndpointMusicSupportedConfigs.watchEndpointMusicConfig.musicVideoType)),playlistItemData.videoId,badges.musicInlineBadgeRenderer.icon.iconType,thumbnail.musicThumbnailRenderer.thumbnail.thumbnails(url,width,height))"
+pub const SEARCH_FIELD_MASK: str = "contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicShelfRenderer.contents.musicResponsiveListItemRenderer(flexColumns.musicResponsiveListItemFlexColumnRenderer.text.runs(text,navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs),watchEndpoint.watchEndpointMusicSupportedConfigs.watchEndpointMusicConfig.musicVideoType)),navigationEndpoint.browseEndpoint(browseId,browseEndpointContextSupportedConfigs),playlistItemData.videoId,badges.musicInlineBadgeRenderer.icon.iconType,thumbnail.musicThumbnailRenderer.thumbnail.thumbnails(url,width,height))"
 pub const PLAYER_FIELD_MASK: str = "playabilityStatus(status),streamingData(adaptiveFormats(itag,url,mimeType,bitrate,contentLength))"
 pub const WEB_SEARCH_FIELD_MASK: str = "contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents.itemSectionRenderer.contents.videoRenderer(videoId,title.runs.text,lengthText.simpleText)"
 

@@ -1023,3 +1023,9 @@ test "plural kind: handle_search rejects unknown plural kind" {
     let .Err(e) = result else { return }
     assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
 }
+
+test "search requests browse identity on both renderer and title runs" {
+    let headers = search_build_headers()
+    assert headers.contains("navigationEndpoint.browseEndpoint(browseId,browseEndpointContextSupportedConfigs)")
+    assert headers.contains("navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs)")
+}

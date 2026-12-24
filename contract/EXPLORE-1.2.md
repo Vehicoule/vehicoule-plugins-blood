@@ -8,6 +8,13 @@
 > **Scope:** YouTube Music Explore (`FEmusic_explore`), Moods & Genres
 > (`FEmusic_moods_and_genres`), Category pages (`FEmusic_moods_and_genres_category`),
 > and multi-kind Search. All wire structs mirror `plugins/ytm/common.blood` exactly.
+>
+> **Proposed vs tested.** Items marked **[x] Done** or **tested** are implemented in
+> `sdk/` and `plugins/ytm/` and verified by `blood test` (Wave 3B: 319 passed).
+> Items marked **[ ]** or **proposed** are design intent only — not yet implemented
+> in the SDK, plugins, host adapter, or Flutter app. The wire-`1.2` SDK version gate
+> (§1.4) and YTM dispatcher gates are **tested**; the Flutter/host integration
+> checklist (§8) is **proposed**.
 
 ---
 
@@ -31,10 +38,24 @@ The host sends `contractVersion = "1.<min(hostMinor, pluginMinor)>"`. For wire `
 | Host minor | Plugin minor | Negotiated | Outcome |
 |---|---|---|---|
 | 0 | any | `"1.0"` | Plugin answers `1.0`; new methods return `unsupported_format` |
-| 1 | 0 or 1 | `"1.1"` | Plugin answers `1.1`; new methods return `unsupported_format` |
+| 1 | 0 | `"1.0"` | Plugin answers `1.0`; new methods return `unsupported_format` |
+| 1 | 1 | `"1.1"` | Plugin answers `1.1`; new methods return `unsupported_format` |
 | 1 | 2 | `"1.1"` | Plugin answers `1.1`; new methods return `unsupported_format` |
-| 2 | 0 or 1 | `"1.1"` | Plugin answers `1.1`; new methods return `unsupported_format` |
+| 2 | 0 | `"1.0"` | Plugin answers `1.0`; new methods return `unsupported_format` |
+| 2 | 1 | `"1.1"` | Plugin answers `1.1`; new methods return `unsupported_format` |
 | 2 | 2 | `"1.2"` | Plugin answers `1.2`; all methods available |
+
+The negotiated version is always `"1.<min(hostMinor, pluginMinor)>"` (CONTRACT.md §1).
+The table above makes the min rule explicit for every combination.
+
+**LRCLIB reconciliation.** The published LRCLIB guest (`org.vehicoule.lrclib`
+v0.3.0/v0.3.1) implements wire `1.0` only (`MAX_MINOR = 0` in
+`plugins/lrclib/lrclib.blood`). Against a wire-`1.2` host, LRCLIB therefore
+negotiates to `"1.0"` — never `"1.1"` — and answers `unsupported_format` for
+`catalogHome` and all wire-`1.1`/`1.2` methods. This is correct per the min
+rule: `min(hostMinor=2, pluginMinor=0) = 0`. Hosts MUST NOT assume that a
+`catalog` capability implies wire `1.1+`; they must check the negotiated
+version per plugin.
 
 A plugin implementing wire `1.2` MUST accept `"1.0"`, `"1.1"`, and `"1.2"` and answer
 with the version it was asked for. A plugin asked for `"1.2"` when it only implements
@@ -55,14 +76,17 @@ with the version it was asked for. A plugin asked for `"1.2"` when it only imple
   `1.2` plugin's `CatalogShelf` with `buttons` present MUST ignore the `buttons`
   field. (In practice the plugin omits `buttons` at `1.1` per the rule above.)
 
-### 1.4 SDK version gate (action required)
+### 1.4 SDK version gate (implemented and tested)
 
-`sdk/contract.blood` `negotiate_version` currently rejects `"1.2"` (see
-`sdk/contract_tests.blood:72`). Implementing wire `1.2` requires:
-
-1. Bump the SDK's maximum accepted minor from `1` to `2`.
-2. Update `sdk/contract_tests.blood` to accept `"1.2"` and reject `"1.3"`.
-3. Gate all new methods and fields behind `negotiatedMinor >= 2`.
+The SDK already supports wire `1.2`. `sdk/contract.blood` exports
+`CONTRACT_MINOR_1_2 = 2` and `CONTRACT_VERSION_1_2 = "1.2"`;
+`negotiate_version` accepts `"1.2"` when `max_minor >= 2` and rejects `"1.3"`.
+`sdk/contract_tests.blood` covers all three minors (`negotiate max_minor 0/1/2`
+tests). The YTM plugin sets `MAX_MINOR = CONTRACT_MINOR_1_2`
+(`plugins/ytm/ytm.blood:85`) and gates new methods behind
+`dispatch_minor(version) >= CONTRACT_MINOR_1_2`. These are **tested** (Wave 3B,
+`blood test` workspace: 319 passed). The Flutter/host integration items in §8
+remain **proposed** (not yet implemented).
 
 ---
 
@@ -203,7 +227,7 @@ Browse the YouTube Music Explore page (`FEmusic_explore`).
   from `singleColumnBrowseResultsRenderer.tabs[0].tabRenderer.content.sectionListRenderer.contents[]`.
 - **Nav buttons:** From `musicNavigationButtonRenderer` with `clickCommand.browseEndpoint`
   and `solid.leftStripeColor` (matches `common.blood` `CatalogNavButton` doc comment).
-- **Response cap:** `MAX_BROWSE_RESPONSE_BYTES` (1 MiB). Exceeding returns `transient`
+- **Response cap:** `CAT_MAX_BROWSE_BYTES` (3 MiB). Exceeding returns `transient`
   with `providerCode: "BROWSE_TOO_LARGE"` (see §7).
 
 ### 3.4 Errors
@@ -212,8 +236,8 @@ Browse the YouTube Music Explore page (`FEmusic_explore`).
 |---|---|---|
 | HTTP 429 | `rate_limited` | `HTTP_429` (+ `retryAfterMs`) |
 | HTTP 5xx | `transient` | `HTTP_<status>` |
-| Response > 1 MiB | `transient` | `BROWSE_TOO_LARGE` |
-| Response > 2 MiB (host cap) | `transient` | `HTTP_TRANSPORT` |
+| Response > 3 MiB (≤ effective cap) | `transient` | `BROWSE_TOO_LARGE` |
+| Response exceeds the configured host limit | `plugin_failure` | — |
 | Malformed upstream JSON | `transient` | `BROWSE_MALFORMED` |
 | Transport failure | `transient` | `HTTP_TRANSPORT` |
 
@@ -299,7 +323,7 @@ Each `CatalogNavButton` in `buttons` carries:
 - **Parser:** Extracts `musicNavigationButtonRenderer` entries grouped by section
   header. Each button's `clickCommand.browseEndpoint.params` becomes the
   `CatalogNavButton.params` used by `catalogCategory` (§5).
-- **Response cap:** `MAX_BROWSE_RESPONSE_BYTES` (1 MiB).
+- **Response cap:** `CAT_MAX_BROWSE_BYTES` (3 MiB).
 
 ### 4.5 Errors
 
@@ -382,78 +406,50 @@ the only way to identify which category page to browse; without it the request
 is meaningless. This matches CONTRACT.md §4: `unsupported_format` covers
 "missing required input."
 
-### 5.4 The 2 MiB host/SDK HTTP response cap — `BROWSE_TOO_LARGE`
+### 5.3a `providerId` vs `params` — two different identifier kinds
 
-Live `FEmusic_moods_and_genres_category` browse responses can reach **~2.7 MB**,
-exceeding both:
+The wire uses two distinct identifier kinds that must not be conflated:
 
-- The plugin-level `MAX_BROWSE_RESPONSE_BYTES` (**1 MiB** = 1 048 576 bytes)
-- The SDK/host `MAX_HTTP_RESPONSE` (**2 MiB** = 2 097 152 bytes, see
-  `common.blood` `MAX_HTTP_RESPONSE_BYTES` and `sdk/extism.blood`)
+| Identifier | Wire field | Stability | Used by |
+|---|---|---|---|
+| **`providerId`** | `providerId` | Stable across sessions; the canonical cross-session entity key | `resolve`, `catalogAlbum`, `catalogArtist`, `catalogPlaylist` (wire 1.1+), `candidates` output, `lyrics` output |
+| **`params`** | `params` | Ephemeral Innertube browse token; may change between sessions | `catalogCategory` (wire 1.2+), `CatalogNavButton.params`, `CatalogItemRef.params` |
 
-The error mapping is layered:
+**`providerId` is required** for entity-detail methods (`catalogAlbum`,
+`catalogArtist`, `catalogPlaylist` per CONTRACT.md §5) because it is the only
+stable way to identify a specific album, artist, or playlist across sessions.
+The host persists `providerId` in its catalog and uses it for resolve,
+favorites, and history.
 
-| Layer | Cap | Trigger | `error.code` | `providerCode` |
-|---|---|---|---|---|
-| Plugin | 1 MiB (`MAX_BROWSE_RESPONSE_BYTES`) | Body > 1 MiB but ≤ 2 MiB | `transient` | `BROWSE_TOO_LARGE` |
-| SDK/host | 2 MiB (`MAX_HTTP_RESPONSE`) | Body > 2 MiB | `transient` | `HTTP_TRANSPORT` |
+**`params` is required** for `catalogCategory` because Innertube category
+pages are identified by an opaque browse-params protobuf token, not by a
+stable entity ID. The token originates from a `CatalogNavButton.params`
+returned by `catalogMoodsGenres` and is meaningful only in that context.
 
-The plugin MUST check the response body size **before** parsing. When the body
-exceeds `MAX_BROWSE_RESPONSE_BYTES`, it returns `transient` with
-`providerCode: "BROWSE_TOO_LARGE"` — never a crash, never an empty `ok`.
+The wire-`1.2` explore methods (`catalogExplore`, `catalogMoodsGenres`) take
+**neither** `providerId` **nor** `params` — they browse fixed Innertube browse
+IDs (`FEmusic_explore`, `FEmusic_moods_and_genres`) that need no identifier.
+Only `catalogCategory` requires `params`, and no wire-`1.2` method requires
+`providerId`.
 
-When the body exceeds the 2 MiB host cap, the SDK's `http_request` returns
-`.None`, the production fetch wrapper maps it to `HttpRes.status == 0`, and
-`map_ytm_http_error` produces `transient` / `HTTP_TRANSPORT` (see
-`common.blood` `innertube_post_json` and `map_ytm_http_error`).
+### 5.4 Catalog response limits
 
-**Example `BROWSE_TOO_LARGE` envelope:**
+The host checks incoming bytes before the guest can inspect them. The pinned
+host allows 2 MiB. The opt-in Blood build raises this limit to 4 MiB to
+accommodate category pages observed near 2.7 MB. A host refusal is a
+host-owned `plugin_failure` / `policy_denied` and has no guest provider code.
 
-```json
-{
-  "contractVersion": "1.2",
-  "ok": false,
-  "error": {
-    "code": "transient",
-    "message": "YouTube Music browse response exceeded the 1 MiB plugin cap",
-    "providerCode": "BROWSE_TOO_LARGE",
-    "retryable": true
-  }
-}
-```
+The SDK ceiling is 4 MiB. Inside it, `decode_browse_response` in
+`plugins/ytm/catalog.blood` checks `CAT_MAX_BROWSE_BYTES` (3 MiB) before parsing.
+A larger body delivered to the guest returns `transient` with provider code
+`BROWSE_TOO_LARGE`. A host with a limit above 4 MiB can also trigger the SDK
+too-large sentinel, which the catalog adapter maps to the same code.
 
-### 5.5 Future mitigation: host-cap increase or streaming
+### 5.5 Further work
 
-The 1 MiB plugin cap and 2 MiB host cap are both insufficient for live category
-pages (~2.7 MB). Two mitigation paths are outlined for a future wire minor:
-
-**Option A — Raise the host cap (simplest).** Increase `MAX_HTTP_RESPONSE` from
-2 MiB to 4 MiB in `sdk/extism.blood` and the host's `http_request` implementation.
-This is a host-side change with no wire impact. The plugin-level
-`MAX_BROWSE_RESPONSE_BYTES` would also need raising (to e.g. 3 MiB). Risk: larger
-memory pressure on constrained devices; the WASM linear memory cap may need
-adjustment.
-
-**Option B — Field-mask the browse request (recommended).** Send an
-`X-Goog-FieldMask` header (pattern already established by `SEARCH_FIELD_MASK` in
-`common.blood`) to request only the fields the parser needs, dramatically
-reducing response size. Example mask for category pages:
-
-```
-contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicCarouselShelfRenderer(header,contents)
-```
-
-This could bring a 2.7 MB response under 500 KiB. Requires live verification
-against YTM to confirm the mask is honored.
-
-**Option C — Continuation-based pagination.** If the category page supports
-continuation tokens, the plugin could request the first page only and expose
-`continuation` in the output, letting the host paginate. This does not reduce
-the first-page size but bounds per-request memory.
-
-**Recommendation:** Option B (field mask) first, then Option A (cap raise) if
-the mask is insufficient. Both are host/SDK changes that do not require a wire
-version bump.
+Measure the effect of a narrower field mask on category pages before changing
+memory or execution limits. A successful response must retain the navigation
+tokens and provider IDs needed to open the next page.
 
 ### 5.6 Innertube mapping
 
@@ -470,8 +466,8 @@ version bump.
 | Missing/empty `params` | `unsupported_format` | — (no provider code) |
 | HTTP 429 | `rate_limited` | `HTTP_429` (+ `retryAfterMs`) |
 | HTTP 5xx | `transient` | `HTTP_<status>` |
-| Response > 1 MiB (≤ 2 MiB) | `transient` | `BROWSE_TOO_LARGE` |
-| Response > 2 MiB (host cap) | `transient` | `HTTP_TRANSPORT` |
+| Response > 3 MiB (≤ effective cap) | `transient` | `BROWSE_TOO_LARGE` |
+| Response exceeds the configured host limit | `plugin_failure` | — |
 | Malformed upstream JSON | `transient` | `BROWSE_MALFORMED` |
 | Transport failure | `transient` | `HTTP_TRANSPORT` |
 
@@ -500,6 +496,27 @@ Extends the existing `search` method (CONTRACT.md §5) with multi-kind support.
 | `kind` | `string?` | no | See §6.2. Default `"all"` at wire `1.2`. |
 | `limit` | `u64?` | no | 1–50. Default 20. |
 | `locale` | `string?` | no | BCP 47 locale. Maps to `hl`/`gl` for the Innertube context. |
+
+**Universe vs kind — orthogonal axes.** CONTRACT.md §3 defines three
+**universes**: `"music"`, `"video"`, `"books"`. The **`kind`** field (§6.2) is
+a schema-level result-type selector *within* a universe — it filters what kind
+of item comes back (`track`, `album`, `artist`, `playlist`, `video`), not
+which universe is searched. The two axes are independent:
+
+- `universe: "music"` + `kind: "track"` → search music for tracks
+- `universe: "music"` + `kind: "album"` → search music for albums
+- `universe: "books"` + any `kind` → rejected by a music-only guest
+
+**Existing book universe, no book guest.** The `"books"` universe is defined in
+CONTRACT.md §3 but **no published guest implements it**. Both signed guests —
+YTM 0.4.1 (`universes: ["music"]`) and LRCLIB 0.3.0 (`universes: ["music"]`)
+— are music-only. A music-only guest MUST reject `universe: "books"` (or
+`"video"`) with `unsupported_format` before any network call, matching
+CONTRACT.md §5: "a plugin rejects a universe/kind it does not cover." The
+contract currently has **no method for retrieving a book's edition structure
+or content** (CONTRACT.md §5 lists no book-content method); remote book
+discovery and resolution remain open until a compatible signed guest exists
+and the book content contract is defined (vehicoule-blood `docs/STATUS.md` M5).
 
 ### 6.2 `kind` values (wire `1.2`+)
 
@@ -640,7 +657,8 @@ contains mixed-kind results when `kind: "all"` was requested.
 | Other HTTP 5xx | `transient` | `HTTP_<status>` | From `Retry-After` when present | |
 | Malformed upstream JSON | `transient` | `SEARCH_MALFORMED` | — | Changed upstream payload; never reported as empty result |
 | Response > 512 KiB | `transient` | `SEARCH_TOO_LARGE` | — | `MAX_SEARCH_RESPONSE_BYTES` |
-| Response > 2 MiB (host cap) | `transient` | `HTTP_TRANSPORT` | — | SDK `MAX_HTTP_RESPONSE` |
+| Response > 4 MiB (SDK cap, host limit above 4 MiB) | `transient` | `UPSTREAM_TOO_LARGE` | — | SDK `MAX_HTTP_RESPONSE_BYTES` |
+| Response exceeds the configured host limit | `plugin_failure` | — | — | Host `max_http_response_bytes` |
 | Unknown `kind` | `unsupported_format` | — | — | Before any network call |
 | Unknown `universe` | `unsupported_format` | — | — | Before any network call |
 | Transport failure | `transient` | `HTTP_TRANSPORT` | — | |
@@ -661,19 +679,43 @@ from "malformed payload" (`SEARCH_MALFORMED`).
 
 | `providerCode` | `error.code` | Introduced by | Meaning |
 |---|---|---|---|
-| `BROWSE_TOO_LARGE` | `transient` | `catalogExplore`, `catalogMoodsGenres`, `catalogCategory` | Browse response exceeded `MAX_BROWSE_RESPONSE_BYTES` (1 MiB) |
+| `BROWSE_TOO_LARGE` | `transient` | `catalogExplore`, `catalogMoodsGenres`, `catalogCategory` | Browse response exceeded `CAT_MAX_BROWSE_BYTES` (3 MiB) |
 | `BROWSE_MALFORMED` | `transient` | `catalogExplore`, `catalogMoodsGenres`, `catalogCategory` | Browse response JSON does not match expected schema |
 | `SEARCH_MALFORMED` | `transient` | `search` (multi-kind) | Search response JSON does not match expected schema |
 
 All other error codes and `providerCode` values are unchanged from CONTRACT.md §4
 and `common.blood` `map_ytm_http_error`.
 
-### 7.2 `plugin_failure` discipline
+### 7.2 `plugin_failure` discipline, denial semantics, and dev trust
 
 Plugins NEVER emit `plugin_failure` (CONTRACT.md §2). All errors in this
 document are plugin-emitted domain/upstream errors with Extism code `0`.
 `plugin_failure` remains host-owned (trap, timeout, bad_signature,
 policy_denied, malformed_output, internal).
+
+**Denial semantics.** When the host refuses a request — allowlist mismatch,
+non-public address, disallowed header, cross-origin redirect, or size cap —
+the outcome is `plugin_failure` / `policy_denied` (CONTRACT.md §2). The guest
+call is aborted and the instance discarded; the plugin never sees the refusal
+and cannot retry around it. This is fundamentally different from
+plugin-emitted errors:
+
+- `unsupported_format` — the plugin rejected the input (unknown method, kind,
+  universe, missing required field). The host can fix the request and retry.
+- `transient` / `rate_limited` — the upstream or transport failed. The host
+  can back off and retry.
+- `plugin_failure` / `policy_denied` — the **host's own policy** refused the
+  request. Retrying with the same request is pointless; the host must change
+  its policy or the plugin's signed allowlist.
+
+**Dev trust.** `catalog/stage.mjs dev-sign` generates ephemeral Ed25519
+keypairs in `/tmp` (mode 0700) purely for local dev verification — never for
+production. The host's `PluginRuntime::with_trust_dir` persists verified trust
+state (`.trust.json` + installed slot metadata) crash-safely across restarts,
+enabling offline reactivation via `reactivate_persisted`. Tampered installed
+SHA-256 digests or missing/corrupt trust state fail closed (`-9` eviction,
+`-10` digest refusal). Dev-sign keys and production signing keys are strictly
+separate; no key material lives in any repository.
 
 ---
 
@@ -723,9 +765,12 @@ policy_denied, malformed_output, internal).
 
 #### `sdk/contract.blood` + `sdk/contract_tests.blood`
 
-- [ ] Bump `negotiate_version` max minor from `1` to `2`.
-- [ ] Update tests: accept `"1.2"`, reject `"1.3"`.
+- [x] Bump `negotiate_version` max minor from `1` to `2`. **Done** —
+  `CONTRACT_MINOR_1_2 = 2` exported; `negotiate_version` accepts `"1.2"`.
+- [x] Update tests: accept `"1.2"`, reject `"1.3"`. **Done** —
+  `negotiate max_minor 2` test covers both.
 - [ ] Add `CatalogNavButton`, `CatalogShelf.buttons` wire format tests.
+  **Proposed** — not yet implemented.
 
 ### 8.2 `vehicoule` — Flutter app
 
@@ -780,7 +825,7 @@ policy_denied, malformed_output, internal).
 | `CatalogNavButton` type | New wire type | `{label, colorArgb?, browseId, params?}` |
 | `search` multi-kind | Extended method | `kind` accepts `"all"`, `"track"`, `"video"`, `"album"`, `"artist"`, `"playlist"` |
 | `SearchItem` extended fields | Extended type | Adds `subtitle?`, `year?`, `itemCount?`, `browseId?` to wire output |
-| `BROWSE_TOO_LARGE` | New `providerCode` | Browse response > 1 MiB plugin cap |
+| `BROWSE_TOO_LARGE` | New `providerCode` | Browse response > 3 MiB plugin cap |
 | `BROWSE_MALFORMED` | New `providerCode` | Browse response JSON schema mismatch |
 | `SEARCH_MALFORMED` | New `providerCode` | Search response JSON schema mismatch |
 

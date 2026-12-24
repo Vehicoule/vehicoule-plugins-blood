@@ -11,6 +11,8 @@ namespace vehicoule.plugins.ytm
 //         (unsupported_format at 1.0)
 // - 1.2+: catalogExplore, catalogMoodsGenres, catalogCategory
 //         (unsupported_format at 1.0/1.1)
+// - 1.2+: search kinds other than "track" (unsupported_format at 1.0/1.1,
+//         refused pre-network; an omitted kind defaults to "track" below 1.2)
 //
 // Instance-scoped VisitorState (R2): Blood rejects top-level mutable `let`
 // ("a top-level value is a `const`"), so the production dispatcher cannot
@@ -119,6 +121,46 @@ priv fn version_gated_error(version: str, method: str, min_minor: u64) -> str {
     )
 }
 
+/// Pre-network search-kind gate for wire <1.2 (EXPLORE-1.2.md §1.3): the 1.1
+/// kind set is "track" only. Returns the params JSON to hand to
+/// `handle_search`, or a typed error:
+/// - a present kind other than "track" -> unsupported_format, zero network;
+/// - an omitted kind -> params with "kind":"track" injected (the 1.0/1.1
+///   default; the unfiltered default applies at wire 1.2+ only);
+/// - an unreadable kind (explicit null / wrong type) -> params unchanged, so
+///   `handle_search` emits the same validation error as at any version.
+priv fn ytm_search_kind_gate(params_json: str) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(params_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind_opt = vehicoule.sdk.contract.non_null_str(c, "kind") catch { std.json.Bad { .. } =>
+        return .Ok(params_json.clone())
+    }
+    if kind_opt is .Some(k) {
+        if k != "track" {
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported(
+                "Search kind $k requires contractVersion 1.2 or newer",
+            ))
+        }
+        return .Ok(params_json.clone())
+    }
+    .Ok(ytm_inject_track_kind(params_json))
+}
+
+/// Injects `"kind":"track"` into a validated params JSON object (the wire
+/// <1.2 omitted-kind default). `params_json` is guaranteed to be a JSON
+/// object by `parse_invoke_request`; the insertion point is its closing
+/// brace, so string values containing braces cannot corrupt the result.
+priv fn ytm_inject_track_kind(params_json: str) -> str {
+    let trimmed = params_json.trim()
+    if trimmed.len() < 2 { return params_json.clone() }
+    let inner = trimmed[1..trimmed.len() - 1].trim()
+    if inner.is_empty() {
+        return "{\"kind\":\"track\"}"
+    }
+    let head = trimmed[0..trimmed.len() - 1].clone()
+    "${head},\"kind\":\"track\"}"
+}
+
 /// Pure request router with an injectable fetch. `mut visitor` carries the
 /// instance-cached visitorData; `resolve` and `warmUp` mutate it in place
 /// (R2 refresh-once) and the caller persists it back to the C static.
@@ -150,7 +192,20 @@ priv fn route(req: vehicoule.sdk.contract.InvokeRequest, mut visitor: VisitorSta
             .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
         }
     } else if method == "search" {
-        match handle_search(params, visitor.visitor_data, .None, fetch) {
+        // Wire <1.2 search-kind gate (EXPLORE-1.2.md §1.3), applied before
+        // any network call. Gating the input also keeps the wire-1.2-only
+        // SearchItem output fields (subtitle, year, itemCount, browseId —
+        // populated solely for non-track kinds) out of 1.0/1.1 responses
+        // without rewriting response payloads.
+        let search_params = if minor < vehicoule.sdk.contract.CONTRACT_MINOR_1_2 {
+            match ytm_search_kind_gate(params) {
+                .Ok(gated) => gated
+                .Err(e) => return vehicoule.sdk.contract.err_envelope(version, e)
+            }
+        } else {
+            params
+        }
+        match handle_search(search_params, visitor.visitor_data, .None, fetch) {
             .Ok(json) => vehicoule.sdk.contract.ok_envelope(version, json)
             .Err(e) => vehicoule.sdk.contract.err_envelope(version, e)
         }
