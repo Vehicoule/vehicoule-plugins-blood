@@ -97,8 +97,38 @@ pub const MAX_HTTP_RESPONSE_BYTES: u64 = 2097152
 // Optional fields use `@std.Json(omit_empty: true)` so they are omitted rather
 // than emitted as explicit `null` (canonical JSON profile, CONTRACT.md notice).
 
+/// Edition hints for a track candidate / catalog track (CONTRACT.md §5
+/// `editionHints`). Mirrors the Rust `EditionHints` — every field is
+/// optional and omitted when empty; `labels` is omitted when empty.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditionHints {
+    @std.Json(omit_empty: true)
+    pub live: Option<bool>
+    @std.Json(omit_empty: true)
+    pub remix: Option<bool>
+    @std.Json(omit_empty: true)
+    pub remaster: Option<bool>
+    @std.Json(omit_empty: true)
+    pub acoustic: Option<bool>
+    @std.Json(omit_empty: true)
+    pub instrumental: Option<bool>
+    @std.Json(omit_empty: true)
+    pub radio_edit: Option<bool>
+    @std.Json(omit_empty: true)
+    pub explicit: Option<bool>
+    @std.Json(omit_empty: true)
+    pub clean: Option<bool>
+    @std.Json(omit_empty: true)
+    pub music_video: Option<bool>
+    @std.Json(omit_empty: true)
+    pub labels: Vec<str>
+}
+
 /// A track candidate returned by `candidates` / `lyricsSearch` / `search`.
-/// Mirrors the Rust `TrackCandidate` (CONTRACT.md §5).
+/// Mirrors the Rust `TrackCandidate` (CONTRACT.md §5). `edition_hints` is
+/// required by the contract (the Rust field has no `skip_serializing_if`);
+/// an all-empty `EditionHints` serializes as `{}`.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct TrackCandidate {
@@ -115,6 +145,7 @@ pub struct TrackCandidate {
     pub explicit: Option<bool>
     @std.Json(omit_empty: true)
     pub artwork_url: Option<str>
+    pub edition_hints: EditionHints
 }
 
 /// A multi-kind search result item (`track` / `album` / `artist` / `playlist`).
@@ -359,6 +390,88 @@ pub fn ascii_lower(s: str) -> str {
         }
     }
     out
+}
+
+// ---- Edition hints detection (mirrors the Rust `extract_edition_hints`) ----------
+//
+// Shared by catalog.blood (CatalogTrack), candidates.blood (candidates),
+// web_recovery.blood (web fallback) and search.blood (lyricsSearch).
+
+priv fn ed_is_ascii_alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn ed_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack_lower)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > h.len() { return false }
+    for i in 0..=(h.len() - n.len()) {
+        let match_here = for j in 0..n.len() {
+            if h[i + j] != n[j] { break false }
+        } else { true }
+        if !match_here { continue }
+        let before_ok = i == 0 || !ed_is_ascii_alphanumeric(h[i - 1])
+        let after_idx = i + n.len()
+        let after_ok = after_idx >= h.len() || !ed_is_ascii_alphanumeric(h[after_idx])
+        if before_ok && after_ok { return true }
+    }
+    false
+}
+
+priv fn ed_has_live_cue(text: str) -> bool {
+    let lower = ascii_lower(text)
+    ed_contains_ascii_word(lower, "live")
+        || lower.contains("en vivo")
+        || lower.contains("ao vivo")
+        || lower.contains("en directo")
+        || lower.contains("en direct")
+        || lower.contains("dal vivo")
+        || ed_contains_ascii_word(lower, "unplugged")
+}
+
+/// Builds the `EditionHints` for a track from its title, explicit-badge flag,
+/// video flag, and optional source label. Mirrors the Rust
+/// `extract_edition_hints` (ytm/src/lib.rs): title-cue detection for live /
+/// remix / remaster / acoustic / instrumental / radioEdit / clean / explicit,
+/// plus parenthetical/bracketed labels (e.g. "(2011 Remaster)", "[Live]").
+priv fn extract_edition_hints(title: str, explicit_badge: bool, is_video: bool, source_label: Option<str>) -> EditionHints {
+    let hints = EditionHints {
+        live: .None, remix: .None, remaster: .None, acoustic: .None,
+        instrumental: .None, radio_edit: .None, explicit: .None, clean: .None,
+        music_video: .None, labels: Vec.new<str>(),
+    }
+    if explicit_badge { hints.explicit = .Some(true) }
+    if is_video { hints.music_video = .Some(true) }
+    let lower = ascii_lower(title)
+    if ed_has_live_cue(title) { hints.live = .Some(true) }
+    if ed_contains_ascii_word(lower, "remix") || ed_contains_ascii_word(lower, "rmx") { hints.remix = .Some(true) }
+    if lower.contains("remaster") { hints.remaster = .Some(true) }
+    if ed_contains_ascii_word(lower, "acoustic") || ed_contains_ascii_word(lower, "unplugged") { hints.acoustic = .Some(true) }
+    if ed_contains_ascii_word(lower, "instrumental") || ed_contains_ascii_word(lower, "karaoke") { hints.instrumental = .Some(true) }
+    if lower.contains("radio edit") || lower.contains("single edit") { hints.radio_edit = .Some(true) }
+    if ed_contains_ascii_word(lower, "clean") || ed_contains_ascii_word(lower, "censored") { hints.clean = .Some(true) }
+    if ed_contains_ascii_word(lower, "explicit") { hints.explicit = .Some(true) }
+    if source_label is .Some(label) { hints.labels.push(label.clone()) }
+    let pairs = [("(", ")"), ("[", "]")]
+    for pi in 0..pairs.len() {
+        let (open, close) = pairs[pi]
+        let search_from: u64 = 0
+        let scanning = true
+        while scanning {
+            let start = title.find_from(open, search_from) catch { NotFound { .. } => break }
+            let label_start = start + 1
+            let end = title.find_from(close, label_start) catch { NotFound { .. } => break }
+            let label = title[label_start..end].trim()
+            if !label.is_empty() && label.len() <= 80 {
+                let exists = for li in 0..hints.labels.len() {
+                    if hints.labels[li] == label { break true }
+                } else { false }
+                if !exists { hints.labels.push(label.clone()) }
+            }
+            search_from = end + 1
+        }
+    }
+    hints
 }
 
 /// Percent-encodes one query component like the Rust reference: unreserved

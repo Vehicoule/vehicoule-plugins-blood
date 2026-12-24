@@ -271,6 +271,7 @@ test "TrackCandidate omits None optional fields" {
         isrc: .None,
         explicit: .None,
         artwork_url: .None,
+        edition_hints: extract_edition_hints("Bohemian Rhapsody", false, false, .None),
     }
     let json = std.json.encode(cand)
     assert !json.contains("album")
@@ -281,6 +282,7 @@ test "TrackCandidate omits None optional fields" {
     assert !json.contains("null")
     assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
     assert json.contains("\"title\":\"Bohemian Rhapsody\"")
+    assert json.contains("\"editionHints\":{}")
 }
 
 test "TrackCandidate includes Some optional fields" {
@@ -295,6 +297,7 @@ test "TrackCandidate includes Some optional fields" {
         isrc: .Some("GBUM71029604"),
         explicit: .Some(false),
         artwork_url: .Some("https://lh3.googleusercontent.com/a=w1200-h1200-l90-rj"),
+        edition_hints: extract_edition_hints("Bohemian Rhapsody", false, false, .None),
     }
     let json = std.json.encode(cand)
     assert json.contains("\"album\":\"A Night At The Opera\"")

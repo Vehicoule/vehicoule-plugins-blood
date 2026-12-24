@@ -15,8 +15,9 @@ namespace vehicoule.plugins.ytm
 //   4. verificationOnly inputs go straight to web recovery.
 //
 // Blood port notes vs the Rust reference:
-// - `TrackCandidate` has no `edition_hints` field (see common.blood); live /
-//   karaoke cues are detected from title/album text directly.
+// - `TrackCandidate.edition_hints` is populated via the shared
+//   `extract_edition_hints` (common.blood); live / karaoke cues are detected
+//   from title/album text directly.
 // - Empty result with no upstream error maps to `no_match`.
 // - Locale inference is simplified to ISRC country + non-Latin script
 //   detection for the most common scripts.
@@ -74,7 +75,7 @@ priv fn cand_parse_artists_array(cursor: std.json.Cursor) -> Result<Vec<str>, ve
             return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid invoke request JSON"))
         }
         if next is .Some(elem) {
-            let s = elem.as_str() catch { std.json.Bad { .. } => "" }
+            let s = elem.as_str() catch { std.json.Bad { .. } => continue }
             let trimmed = s.trim()
             if !trimmed.is_empty() && trimmed.len() <= MAX_TEXT_BYTES && artists.len() < MAX_ARTISTS {
                 artists.push(trimmed.clone())
@@ -550,8 +551,7 @@ priv fn cand_innertube_search(query: str, limit: u64, hl: str, gl: str, kind: Ca
     let res = fetch(req)
 
     if res.status < 200 || res.status >= 300 {
-        let body_str = std.text.from_utf8_slice(res.body.view_of()) catch { std.Malformed { .. } => "" }
-        return .Err(map_ytm_http_error(res.status, res.headers_json, body_str, now_epoch_secs))
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
     }
 
     cand_parse_search_response(res.body.view_of(), limit, kind)
@@ -861,6 +861,32 @@ priv fn cand_parse_music_item(item: std.json.Cursor, kind: CandSearchKind) -> Op
     }
 
     let explicit = cand_parse_explicit_badge(item)
+    let explicit_badge = explicit is .Some(true)
+
+    // Edition hints (mirrors the Rust `parse_music_item`): is_video from the
+    // OMV music video type; source_label for art_track / official_audio.
+    let is_video = false
+    match music_video_type {
+        .Some(mvt) => { if mvt == "MUSIC_VIDEO_TYPE_OMV" { is_video = true } }
+        .None => {},
+    }
+    let source_label: Option<str> = .None
+    if !is_video {
+        match music_video_type {
+            .Some(mvt) => {
+                if mvt == "MUSIC_VIDEO_TYPE_ATV" { source_label = .Some("art_track") }
+                else if mvt == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" { source_label = .Some("official_audio") }
+            }
+            .None => { if album is .Some(_) { source_label = .Some("art_track") } },
+        }
+    }
+    let edition_hints = extract_edition_hints(title, explicit_badge, is_video, source_label)
+    if kind is .Videos {
+        match music_video_type {
+            .Some(mvt) => { if mvt == "MUSIC_VIDEO_TYPE_OMV" { edition_hints.labels.push("official_clip") } }
+            .None => {},
+        }
+    }
 
     .Some(TrackCandidate {
         provider_id: video_id,
@@ -871,6 +897,7 @@ priv fn cand_parse_music_item(item: std.json.Cursor, kind: CandSearchKind) -> Op
         isrc: .None,
         explicit: explicit,
         artwork_url: cand_extract_artwork(item),
+        edition_hints: edition_hints,
     })
 }
 
@@ -896,10 +923,9 @@ priv fn cand_plan_fallback_searches(input: CandInput, primary: CandSearchSpec) -
     if stripped_title != title {
         let q = cand_truncate_utf8("${primary_artist} ${stripped_title}", MAX_QUERY_BYTES)
         if q != primary.query {
-            let dup = false
-            for s in plan {
-                if s.query == q { dup = true; break }
-            }
+            let dup = for s in plan {
+                if s.query == q { break true }
+            } else { false }
             if !dup { plan.push(CandSearchSpec { query: q, hl: "en", gl: "US" }) }
         }
     }
@@ -911,10 +937,9 @@ priv fn cand_plan_fallback_searches(input: CandInput, primary: CandSearchSpec) -
                 let base = cand_strip_parentheticals(title)
                 let q = cand_truncate_utf8("${primary_artist} ${base} ${album_trimmed}", MAX_QUERY_BYTES)
                 if q != primary.query {
-                    let dup = false
-                    for s in plan {
-                        if s.query == q { dup = true; break }
-                    }
+                    let dup = for s in plan {
+                        if s.query == q { break true }
+                    } else { false }
                     if !dup { plan.push(CandSearchSpec { query: q, hl: "en", gl: "US" }) }
                 }
             }
@@ -926,10 +951,9 @@ priv fn cand_plan_fallback_searches(input: CandInput, primary: CandSearchSpec) -
     match locale {
         .Some((hl, gl)) => {
             if hl != primary.hl || gl != primary.gl {
-                let dup = false
-                for s in plan {
-                    if s.query == primary.query && s.hl == hl && s.gl == gl { dup = true; break }
-                }
+                let dup = for s in plan {
+                    if s.query == primary.query && s.hl == hl && s.gl == gl { break true }
+                } else { false }
                 if !dup {
                     plan.push(CandSearchSpec { query: primary.query.clone(), hl: hl, gl: gl })
                 }
@@ -964,10 +988,9 @@ priv fn cand_merge_candidates(target: CandNormalizedTarget, move primary: Vec<Tr
     // Dedup by provider_id, capped at `limit`.
     for cand in move fallback_hits {
         if out.len() >= capped { break }
-        let already = false
-        for id in seen {
-            if id == cand.provider_id { already = true; break }
-        }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
         if !already {
             seen.push(cand.provider_id.clone())
             out.push(cand)
@@ -975,10 +998,9 @@ priv fn cand_merge_candidates(target: CandNormalizedTarget, move primary: Vec<Tr
     }
     for cand in move primary {
         if out.len() >= capped { break }
-        let already = false
-        for id in seen {
-            if id == cand.provider_id { already = true; break }
-        }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
         if !already {
             seen.push(cand.provider_id.clone())
             out.push(cand)
@@ -986,10 +1008,9 @@ priv fn cand_merge_candidates(target: CandNormalizedTarget, move primary: Vec<Tr
     }
     for cand in move fallback_rest {
         if out.len() >= capped { break }
-        let already = false
-        for id in seen {
-            if id == cand.provider_id { already = true; break }
-        }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
         if !already {
             seen.push(cand.provider_id.clone())
             out.push(cand)

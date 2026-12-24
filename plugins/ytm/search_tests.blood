@@ -397,7 +397,7 @@ test "handle_search sends correct request for track kind" {
     let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"kind\":\"track\",\"limit\":5}"
     let result = handle_search(input, .None, .None, { req =>
         captured_url.push(req.url)
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{\"content-type\":\"application/json\"}", body)
     })
@@ -419,7 +419,7 @@ test "handle_search omits params for unfiltered (all) search" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"kind\":\"all\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -433,7 +433,7 @@ test "handle_search omits params when kind is absent" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -447,7 +447,7 @@ test "handle_search sends album params token" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"kind\":\"album\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -461,7 +461,7 @@ test "handle_search sends artist params token" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"kind\":\"artist\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -475,7 +475,7 @@ test "handle_search sends playlist params token" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"kind\":\"playlist\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -489,7 +489,7 @@ test "handle_search sends video params token" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"kind\":\"video\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -503,7 +503,7 @@ test "handle_search includes visitorData when provided" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\"}"
     let result = handle_search(input, .Some("CgtToken123"), .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -517,7 +517,7 @@ test "handle_search uses locale for hl when valid" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"locale\":\"fr\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -531,7 +531,7 @@ test "handle_search defaults hl to en for invalid locale" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"query\":\"test\",\"locale\":\"fr_FRsomethingverylong\"}"
     let result = handle_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -546,7 +546,7 @@ test "C1 ytm-search-rate-limited: 429 + Retry-After 12 -> rate_limited / HTTP_42
     let headers = "{\"content-type\":\"application/json; charset=UTF-8\",\"retry-after\":\"12\"}"
     let call_count: u64 = 0
     let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         call_count += 1
         mock_res(429, headers, err_body)
     })
@@ -563,7 +563,7 @@ test "C1 ytm-search-transient-503: 503 -> transient / HTTP_503, no retryAfterMs"
     let headers = "{\"content-type\":\"application/json; charset=UTF-8\"}"
     let call_count: u64 = 0
     let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         call_count += 1
         mock_res(503, headers, err_body)
     })
@@ -580,7 +580,7 @@ test "C1 ytm-search-malformed: 200 wrong-shape -> transient / SEARCH_MALFORMED, 
     let headers = "{\"content-type\":\"application/json; charset=UTF-8\"}"
     let call_count: u64 = 0
     let input = "{\"query\":\"Queen Bohemian Rhapsody\",\"universe\":\"music\",\"kind\":\"track\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         call_count += 1
         mock_res(200, headers, malformed_body)
     })
@@ -594,7 +594,7 @@ test "C1 ytm-search-malformed: 200 wrong-shape -> transient / SEARCH_MALFORMED, 
 
 test "handle_search: transport failure (status 0) -> transient / HTTP_TRANSPORT" {
     let input = "{\"query\":\"test\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         HttpRes { status: 0, headers_json: "{}", body: Vec.new<u8>() }
     })
     assert result is .Err(_)
@@ -605,7 +605,7 @@ test "handle_search: transport failure (status 0) -> transient / HTTP_TRANSPORT"
 
 test "handle_search: invalid UTF-8 body -> transient / SEARCH_MALFORMED" {
     let input = "{\"query\":\"test\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         let body = Vec.new<u8>()
         body.push(0xFF)
         body.push(0xFE)
@@ -619,7 +619,7 @@ test "handle_search: invalid UTF-8 body -> transient / SEARCH_MALFORMED" {
 
 test "handle_search: response over size cap -> transient / SEARCH_TOO_LARGE" {
     let input = "{\"query\":\"test\"}"
-    let result = handle_search(input, .None, .None, { req =>
+    let result = handle_search(input, .None, .None, { _req =>
         let big = std.text.repeat("x", 524_289)
         mock_res(200, "{}", big)
     })
@@ -635,7 +635,7 @@ test "handle_search result omits None fields (canonical JSON profile)" {
     let item = fixture_track_item("Song", "vid000000001", "Artist", "Album", "3:00")
     let body = fixture_search_body(item)
     let input = "{\"query\":\"test\",\"kind\":\"track\"}"
-    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert !json.contains("\"subtitle\"")
@@ -653,7 +653,7 @@ test "handle_search result includes album fields for album kind" {
     let item = fixture_album_item("The Album", "MPREb_xyz", "The Artist", "1999")
     let body = fixture_search_body(item)
     let input = "{\"query\":\"test\",\"kind\":\"album\"}"
-    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert json.contains("\"kind\":\"album\"")
@@ -669,7 +669,7 @@ test "handle_search enforces limit in result" {
     let item3 = fixture_track_item("Song 3", "vid000000003", "A", "B", "3:02")
     let body = fixture_search_body("${item1},${item2},${item3}")
     let input = "{\"query\":\"test\",\"kind\":\"track\",\"limit\":2}"
-    let result = handle_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert json.contains("vid000000001")
@@ -685,7 +685,7 @@ test "handle_lyrics_search sends Songs params and returns TrackCandidates" {
     let captured_body = std.text.with_capacity(1024)
     let input = "{\"lyricQuery\":\"caught in a landslide no escape from reality\",\"limit\":5}"
     let result = handle_lyrics_search(input, .None, .None, { req =>
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         mock_res(200, "{}", body)
     })
@@ -726,7 +726,7 @@ test "handle_lyrics_search rejects bad limit before network" {
 
 test "handle_lyrics_search propagates HTTP errors" {
     let input = "{\"lyricQuery\":\"test\"}"
-    let result = handle_lyrics_search(input, .None, .None, { req =>
+    let result = handle_lyrics_search(input, .None, .None, { _req =>
         mock_res(503, "{}", "{\"error\":{\"code\":503}}")
     })
     assert result is .Err(_)
@@ -737,7 +737,7 @@ test "handle_lyrics_search propagates HTTP errors" {
 
 test "handle_lyrics_search propagates malformed body error" {
     let input = "{\"lyricQuery\":\"test\"}"
-    let result = handle_lyrics_search(input, .None, .None, { req =>
+    let result = handle_lyrics_search(input, .None, .None, { _req =>
         mock_res(200, "{}", "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[]}}}")
     })
     assert result is .Err(_)
@@ -750,7 +750,7 @@ test "handle_lyrics_search candidate omits None optional fields" {
     let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Unknown Song\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Some Artist\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}}],\"playlistItemData\":{\"videoId\":\"vid000000001\"}}}"
     let body = fixture_search_body(item)
     let input = "{\"lyricQuery\":\"test\"}"
-    let result = handle_lyrics_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    let result = handle_lyrics_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert json.contains("\"providerId\":\"vid000000001\"")
@@ -768,7 +768,7 @@ test "parse track item with explicit badge sets explicit in lyricsSearch candida
     let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Explicit Song\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}}],\"badges\":[{\"musicInlineBadgeRenderer\":{\"icon\":{\"iconType\":\"MUSIC_EXPLICIT_BADGE\"}}}],\"playlistItemData\":{\"videoId\":\"vid000000001\"}}}"
     let body = fixture_search_body(item)
     let input = "{\"lyricQuery\":\"test\"}"
-    let result = handle_lyrics_search(input, .None, .None, { req => mock_res(200, "{}", body) })
+    let result = handle_lyrics_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert json.contains("\"explicit\":true")

@@ -206,6 +206,8 @@ test "catalogAlbum accepts OLAK5uy_ prefix and normalizes to VL" {
     // The key assertion is that validation passed (error is not UnsupportedFormat)
     if result.is_err() {
         assert cat_test_err_code(result) != vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+    } else {
+        assert result.is_ok()
     }
 }
 
@@ -281,6 +283,8 @@ test "catalogPlaylist accepts VL prefix as-is" {
     // Validation should pass; parsing may fail since fixture is for a different playlist.
     if result.is_err() {
         assert cat_test_err_code(result) != vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+    } else {
+        assert result.is_ok()
     }
 }
 

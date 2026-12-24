@@ -88,6 +88,7 @@ test "web_search_candidates extracts duration from lengthText" {
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 3
     assert cands[0].duration_ms == .Some(3_723_000)
@@ -100,6 +101,7 @@ test "web_search_candidates extracts best thumbnail" {
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 1
     assert cands[0].artwork_url == .Some("https://x.com/large.jpg")
@@ -110,6 +112,7 @@ test "web_search_candidates falls back to longBylineText when ownerText absent" 
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 1
     assert cands[0].artists.len() == 1
@@ -125,6 +128,7 @@ test "web_search_candidates skips entries with invalid videoId" {
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 1
     assert cands[0].provider_id == "dQw4w9WgXcQ"
@@ -135,6 +139,7 @@ test "web_search_candidates skips entries with empty title" {
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 1
     assert cands[0].provider_id == "BSTsnWoslP4"
@@ -145,6 +150,7 @@ test "web_search_candidates handles empty results gracefully" {
     let result = web_search_candidates("test", "en", "US", .None, { _req =>
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
     })
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 0
 }
@@ -251,7 +257,7 @@ test "web_search_candidates builds correct request" {
     let _ = web_search_candidates("PNL Tahia", "fr", "FR", .None, { req =>
         captured_url.push(req.url)
         captured_headers.push(req.headers_json)
-        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "" }
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
         captured_body.push(body_str)
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[]}}}}}") }
     })

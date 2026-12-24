@@ -64,6 +64,7 @@ priv fn cand_test_make_cand(id: str, title: str, artist: str, dur: Option<u64>) 
         isrc: .None,
         explicit: .None,
         artwork_url: .None,
+        edition_hints: extract_edition_hints(title, false, false, .None),
     }
 }
 
@@ -221,6 +222,7 @@ test "cand_parse_candidates_input rejects invalid limit" {
 test "cand_parse_candidates_input defaults limit to 10" {
     let json = "{\"title\":\"Song\",\"artists\":[\"A\"]}"
     let result = cand_parse_candidates_input(json)
+    assert result.is_ok()
     let .Ok(input) = result else { return }
     assert input.limit == 10
 }
@@ -228,6 +230,7 @@ test "cand_parse_candidates_input defaults limit to 10" {
 test "cand_parse_candidates_input parses verificationOnly" {
     let json = "{\"title\":\"Song\",\"artists\":[\"A\"],\"verificationOnly\":true}"
     let result = cand_parse_candidates_input(json)
+    assert result.is_ok()
     let .Ok(input) = result else { return }
     assert input.verification_only
 }
@@ -352,6 +355,7 @@ test "cand_parse_search_response respects limit" {
     let body = cand_test_ytm_doc(items)
     let bytes = std.bytes.of_str(body)
     let result = cand_parse_search_response(bytes.view_of(), 2, .Songs)
+    assert result.is_ok()
     let .Ok(cands) = result else { return }
     assert cands.len() == 2
 }
@@ -513,7 +517,7 @@ test "handle_candidates enforces budget with many fallbacks available" {
     let call_count = Vec.new<u64>()
     call_count.push(0)
     let input_json = "{\"title\":\"Song (Live)\",\"artists\":[\"Artist\"],\"album\":\"Live Album\",\"durationMs\":200000,\"isrc\":\"FRABC1900001\"}"
-    let _ = handle_candidates(input_json, .None, .None, { req =>
+    let _ = handle_candidates(input_json, .None, .None, { _req =>
         let cur = call_count[0]
         call_count[0] = cur + 1
         HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
@@ -612,7 +616,7 @@ test "handle_candidates degrades gracefully on fallback 429 with primary candida
     let call_count = Vec.new<u64>()
     call_count.push(0)
     let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"],\"isrc\":\"GBUM71029604\"}"
-    let result = handle_candidates(input_json, .None, .None, { req =>
+    let result = handle_candidates(input_json, .None, .None, { _req =>
         let cur = call_count[0]
         call_count[0] = cur + 1
         if cur == 0 {
@@ -628,7 +632,7 @@ test "handle_candidates returns error when all searches fail and no candidates" 
     let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"],\"isrc\":\"GBUM71029604\"}"
     let call_count = Vec.new<u64>()
     call_count.push(0)
-    let result = handle_candidates(input_json, .None, .None, { req =>
+    let result = handle_candidates(input_json, .None, .None, { _req =>
         let cur = call_count[0]
         call_count[0] = cur + 1
         if cur == 0 {

@@ -93,6 +93,7 @@ priv fn wrec_parse_video_renderer(vr: std.json.Cursor) -> Option<TrackCandidate>
         isrc: .None,
         explicit: .None,
         artwork_url: artwork_url,
+        edition_hints: extract_edition_hints(title, false, false, .None),
     })
 }
 
@@ -229,8 +230,7 @@ pub fn web_search_candidates(query: str, hl: str, gl: str, now_epoch_secs: Optio
     let res = fetch(req)
 
     if res.status < 200 || res.status >= 300 {
-        let body_str = std.text.from_utf8_slice(res.body.view_of()) catch { std.Malformed { .. } => "" }
-        return .Err(map_ytm_http_error(res.status, res.headers_json, body_str, now_epoch_secs))
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
     }
 
     wrec_parse_web_response(res.body.view_of())

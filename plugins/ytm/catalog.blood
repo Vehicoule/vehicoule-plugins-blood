@@ -12,7 +12,7 @@ namespace vehicoule.plugins.ytm
 // Parsing rules mirror the Rust reference at
 // vehicule-plugins/plugins/ytm/src/catalog.rs. Wire output structs use the
 // common.blood foundation types (CatalogItemRef, CatalogNavButton,
-// CatalogShelf) plus the CatalogTrack/EditionHints types defined here.
+// CatalogShelf, EditionHints) plus the CatalogTrack type defined here.
 //
 // HTTP response size cap: browse responses over MAX_BROWSE_RESPONSE_BYTES
 // (1 MiB) are rejected with `transient` / "BROWSE_TOO_LARGE". Responses over
@@ -21,33 +21,9 @@ namespace vehicoule.plugins.ytm
 // "HTTP_TRANSPORT". Never a crash, never an empty ok.
 
 // ---- Wire output types ---------------------------------------------------------
-
-/// Edition hints for a catalog track (CONTRACT.md common.schema.json
-/// `editionHints`). Mirrors the Rust `EditionHints`.
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct EditionHints {
-    @std.Json(omit_empty: true)
-    pub live: Option<bool>
-    @std.Json(omit_empty: true)
-    pub remix: Option<bool>
-    @std.Json(omit_empty: true)
-    pub remaster: Option<bool>
-    @std.Json(omit_empty: true)
-    pub acoustic: Option<bool>
-    @std.Json(omit_empty: true)
-    pub instrumental: Option<bool>
-    @std.Json(omit_empty: true)
-    pub radio_edit: Option<bool>
-    @std.Json(omit_empty: true)
-    pub explicit: Option<bool>
-    @std.Json(omit_empty: true)
-    pub clean: Option<bool>
-    @std.Json(omit_empty: true)
-    pub music_video: Option<bool>
-    @std.Json(omit_empty: true)
-    pub labels: Vec<str>
-}
+//
+// `EditionHints` and `extract_edition_hints` live in common.blood (shared with
+// candidates.blood / web_recovery.blood / search.blood).
 
 /// A track within a catalog album / artist / playlist response
 /// (CONTRACT.md catalog.schema.json `catalogTrack`).
@@ -293,12 +269,11 @@ priv fn normalize_artwork_url(url: str) -> Option<str> {
         let params_start = rest_start + ei + 1
         let params_len = owned.len() - params_start
         if base_len == 0 { break }
-        let params_ok = true
-        for i in 0..params_len {
+        let params_ok = for i in 0..params_len {
             let b = owned.byte(params_start + i)
             let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-            if !ok { params_ok = false; break }
-        }
+            if !ok { break false }
+        } else { true }
         if !params_ok { break }
         if params_len > 0 && owned.byte(params_start) == 'w' {
             let max_dim: u64 = 0
@@ -314,12 +289,11 @@ priv fn normalize_artwork_url(url: str) -> Option<str> {
                             smart_crop = true
                         } else if first == 'w' || first == 'h' {
                             let num: u64 = 0
-                            let valid = true
-                            for di in 1..token_len {
+                            let valid = for di in 1..token_len {
                                 let db = owned.byte(params_start + token_start + di)
-                                if db < '0' || db > '9' { valid = false; break }
+                                if db < '0' || db > '9' { break false }
                                 num = num * 10 + (db - '0').to_u64()
-                            }
+                            } else { true }
                             if valid && num > max_dim { max_dim = num }
                         }
                     }
@@ -372,81 +346,7 @@ priv fn normalize_artwork_url(url: str) -> Option<str> {
     .Some(owned)
 }
 
-// ---- Edition hints (mirrors the Rust `extract_edition_hints`) -------------------
-
-priv fn is_ascii_alphanumeric(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-priv fn cat_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
-    let h = std.bytes.of_str(haystack_lower)
-    let n = std.bytes.of_str(needle)
-    if n.len() == 0 || n.len() > h.len() { return false }
-    for i in 0..=(h.len() - n.len()) {
-        let match_here = true
-        for j in 0..n.len() {
-            if h[i + j] != n[j] { match_here = false; break }
-        }
-        if !match_here { continue }
-        let before_ok = i == 0 || !is_ascii_alphanumeric(h[i - 1])
-        let after_idx = i + n.len()
-        let after_ok = after_idx >= h.len() || !is_ascii_alphanumeric(h[after_idx])
-        if before_ok && after_ok { return true }
-    }
-    false
-}
-
-priv fn cat_has_live_cue(text: str) -> bool {
-    let lower = ascii_lower(text)
-    cat_contains_ascii_word(lower, "live")
-        || lower.contains("en vivo")
-        || lower.contains("ao vivo")
-        || lower.contains("en directo")
-        || lower.contains("en direct")
-        || lower.contains("dal vivo")
-        || cat_contains_ascii_word(lower, "unplugged")
-}
-
-priv fn extract_edition_hints(title: str, explicit_badge: bool, is_video: bool, source_label: Option<str>) -> EditionHints {
-    let hints = EditionHints {
-        live: .None, remix: .None, remaster: .None, acoustic: .None,
-        instrumental: .None, radio_edit: .None, explicit: .None, clean: .None,
-        music_video: .None, labels: Vec.new<str>(),
-    }
-    if explicit_badge { hints.explicit = .Some(true) }
-    if is_video { hints.music_video = .Some(true) }
-    let lower = ascii_lower(title)
-    if cat_has_live_cue(title) { hints.live = .Some(true) }
-    if cat_contains_ascii_word(lower, "remix") || cat_contains_ascii_word(lower, "rmx") { hints.remix = .Some(true) }
-    if lower.contains("remaster") { hints.remaster = .Some(true) }
-    if cat_contains_ascii_word(lower, "acoustic") || cat_contains_ascii_word(lower, "unplugged") { hints.acoustic = .Some(true) }
-    if cat_contains_ascii_word(lower, "instrumental") || cat_contains_ascii_word(lower, "karaoke") { hints.instrumental = .Some(true) }
-    if lower.contains("radio edit") || lower.contains("single edit") { hints.radio_edit = .Some(true) }
-    if cat_contains_ascii_word(lower, "clean") || cat_contains_ascii_word(lower, "censored") { hints.clean = .Some(true) }
-    if cat_contains_ascii_word(lower, "explicit") { hints.explicit = .Some(true) }
-    if source_label is .Some(label) { hints.labels.push(label.clone()) }
-    let pairs = [("(", ")"), ("[", "]")]
-    for pi in 0..pairs.len() {
-        let (open, close) = pairs[pi]
-        let search_from: u64 = 0
-        let scanning = true
-        while scanning {
-            let start = title.find_from(open, search_from) catch { NotFound { .. } => break }
-            let label_start = start + 1
-            let end = title.find_from(close, label_start) catch { NotFound { .. } => break }
-            let label = title[label_start..end].trim()
-            if !label.is_empty() && label.len() <= 80 {
-                let exists = false
-                for li in 0..hints.labels.len() {
-                    if hints.labels[li] == label { exists = true; break }
-                }
-                if !exists { hints.labels.push(label.clone()) }
-            }
-            search_from = end + 1
-        }
-    }
-    hints
-}
+// ---- Edition hints (struct + extract_edition_hints live in common.blood) --------
 
 priv fn has_edition_hints(hints: EditionHints) -> bool {
     hints.live is .Some(_) || hints.remix is .Some(_) || hints.remaster is .Some(_)
@@ -899,8 +799,8 @@ priv fn parse_track_duration(c: std.json.Cursor, vid: str, title: str, explicit_
     parse_track_fields(c, vid, title, explicit_badge, music_video_type, flex_columns, final_track_number, duration_ms, defaults)
 }
 
-priv fn parse_track_fields(c: std.json.Cursor, vid: str, title: str, explicit_badge: bool, music_video_type: Option<str>, flex_columns: std.json.Cursor, track_number: Option<u64>, duration_ms: Option<u64>, defaults: TrackDefaults) -> Option<CatalogTrack> {
-    let duration_ms = duration_ms
+priv fn parse_track_fields(c: std.json.Cursor, vid: str, title: str, explicit_badge: bool, music_video_type: Option<str>, flex_columns: std.json.Cursor, track_number: Option<u64>, duration_ms_in: Option<u64>, defaults: TrackDefaults) -> Option<CatalogTrack> {
+    let duration_ms = duration_ms_in
     let artists = Vec.new<str>()
     let fallback_artists = Vec.new<str>()
     let album: Option<str> = .None
@@ -1082,11 +982,10 @@ priv fn parse_track_count(c: std.json.Cursor) -> Option<u64> {
                 cleaned.push(std.text.from_scalar(b.to_u32()))
             }
             if cleaned.is_empty() { continue }
-            let all_digits = true
-            for i in 0..cleaned.len() {
+            let all_digits = for i in 0..cleaned.len() {
                 let b = cleaned.byte(i)
-                if b < '0' || b > '9' { all_digits = false; break }
-            }
+                if b < '0' || b > '9' { break false }
+            } else { true }
             if !all_digits { continue }
             let count = std.num.parse_u64(cleaned) catch {
                 std.Malformed { .. } => continue
@@ -1366,9 +1265,9 @@ priv fn parse_home_section_list(section_list: std.json.Cursor) -> Result<Catalog
     parse_home_contents(section_list, continuation)
 }
 
-priv fn parse_home_contents(section_list: std.json.Cursor, continuation: Option<str>) -> Result<CatalogHomeOutput, vehicoule.sdk.contract.PluginError> {
+priv fn parse_home_contents(section_list: std.json.Cursor, continuation_in: Option<str>) -> Result<CatalogHomeOutput, vehicoule.sdk.contract.PluginError> {
     let shelves = Vec.new<CatalogShelf>()
-    let continuation = continuation.clone()
+    let continuation = continuation_in.clone()
     let .Some(contents) = obj_field(section_list, "contents") else {
         return .Ok(CatalogHomeOutput { shelves: shelves, continuation: continuation.clone() })
     }
@@ -1432,9 +1331,9 @@ priv fn parse_album_main(root: std.json.Cursor, provider_id: str, header: Option
     parse_album_with_sections(root, provider_id, header, section_lists)
 }
 
-priv fn parse_album_with_sections(root: std.json.Cursor, provider_id: str, header: Option<std.json.Cursor>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+priv fn parse_album_with_sections(root: std.json.Cursor, provider_id: str, header_in: Option<std.json.Cursor>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
     // Find header if not at top level.
-    let header = header
+    let header = header_in
     if header is .None {
         for si in 0..section_lists.len() {
             let sl = section_lists[si]
@@ -1520,9 +1419,9 @@ priv fn parse_album_with_sections(root: std.json.Cursor, provider_id: str, heade
     finish_album(provider_id, title, artists, artist_ids, year, artwork_url, description, section_lists)
 }
 
-priv fn finish_album(provider_id: str, title: str, artists: Vec<str>, artist_ids: Vec<str>, year: Option<u64>, artwork_url: Option<str>, description: Option<str>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
+priv fn finish_album(provider_id: str, title: str, artists: Vec<str>, artist_ids: Vec<str>, year: Option<u64>, artwork_url: Option<str>, description_in: Option<str>, section_lists: Vec<std.json.Cursor>) -> Result<CatalogAlbumOutput, vehicoule.sdk.contract.PluginError> {
     let tracks = Vec.new<CatalogTrack>()
-    let description = description.clone()
+    let description = description_in.clone()
     let defaults = TrackDefaults {
         artists: artists.clone(), album: .Some(title.clone()), album_id: .Some(provider_id.clone()),
         artwork_url: artwork_url.clone(), fallback_track_number: .None,
@@ -1613,14 +1512,14 @@ priv fn parse_catalog_artist_response(body: Vec<u8>, provider_id: str) -> Result
     parse_artist_contents(root, provider_id, name, artwork_url, description)
 }
 
-priv fn parse_artist_contents(root: std.json.Cursor, provider_id: str, name: str, artwork_url: Option<str>, description: Option<str>) -> Result<CatalogArtistOutput, vehicoule.sdk.contract.PluginError> {
+priv fn parse_artist_contents(root: std.json.Cursor, provider_id: str, name: str, artwork_url: Option<str>, description_in: Option<str>) -> Result<CatalogArtistOutput, vehicoule.sdk.contract.PluginError> {
     let .Some(contents) = obj_field(root, "contents") else { return .Err(malformed("BROWSE_MALFORMED")) }
     let .Some(section_list) = find_section_list(contents) else { return .Err(malformed("BROWSE_MALFORMED")) }
     let default_artists = Vec.new<str>()
     default_artists.push(name.clone())
     let top_tracks = Vec.new<CatalogTrack>()
     let shelves = Vec.new<CatalogShelf>()
-    let description = description.clone()
+    let description = description_in.clone()
     let .Some(contents_arr) = obj_field(section_list, "contents") else {
         return .Ok(CatalogArtistOutput { provider_id: provider_id.clone(), name: name.clone(), artwork_url: artwork_url.clone(), description: description.clone(), top_tracks: top_tracks, shelves: shelves })
     }
@@ -1690,8 +1589,8 @@ priv fn parse_catalog_playlist_response(body: Vec<u8>, provider_id: str, is_cont
     parse_playlist_shelf_cont_contents(psc, root, provider_id, is_continuation, mut tracks, continuation, found_container)
 }
 
-priv fn parse_playlist_slc_contents(slc: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_slc_contents(slc: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
     let .Some(contents) = obj_field(slc, "contents") else { return parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found) }
     let scanning = true
     while scanning {
@@ -1724,13 +1623,13 @@ priv fn parse_playlist_shelf_cont_contents(shelf: std.json.Cursor, root: std.jso
     parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found)
 }
 
-priv fn parse_playlist_shelf_entries_then_main(shelf: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = parse_playlist_shelf_entries(shelf, mut tracks, continuation)
+priv fn parse_playlist_shelf_entries_then_main(shelf: std.json.Cursor, root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = parse_playlist_shelf_entries(shelf, mut tracks, continuation_in)
     parse_playlist_main(root, provider_id, is_continuation, mut tracks, continuation, found)
 }
 
-priv fn parse_playlist_shelf_entries(shelf: std.json.Cursor, mut tracks: Vec<CatalogTrack>, continuation: Option<str>) -> Option<str> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_shelf_entries(shelf: std.json.Cursor, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>) -> Option<str> {
+    let continuation = continuation_in.clone()
     let empty_artists = Vec.new<str>()
     let defaults = TrackDefaults { artists: empty_artists, album: .None, album_id: .None, artwork_url: .None, fallback_track_number: .None }
     let .Some(contents) = obj_field(shelf, "contents") else { return continuation }
@@ -1750,8 +1649,8 @@ priv fn parse_playlist_shelf_entries(shelf: std.json.Cursor, mut tracks: Vec<Cat
     continuation
 }
 
-priv fn parse_playlist_main(root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_main(root: std.json.Cursor, provider_id: str, is_continuation: bool, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
     let header: Option<std.json.Cursor> = obj_field(root, "header")
     let header = header
     if header is .Some(h) {
@@ -1762,8 +1661,8 @@ priv fn parse_playlist_main(root: std.json.Cursor, provider_id: str, is_continua
     parse_playlist_with_header(root, provider_id, is_continuation, header, mut tracks, continuation, found)
 }
 
-priv fn parse_playlist_with_header(root: std.json.Cursor, provider_id: str, is_continuation: bool, header: Option<std.json.Cursor>, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_with_header(root: std.json.Cursor, provider_id: str, is_continuation: bool, header: Option<std.json.Cursor>, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, found: bool) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
     let .Some(contents) = obj_field(root, "contents") else {
         if is_continuation && found {
             return .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: provider_id.clone(), author: .None, artwork_url: .None, description: .None, track_count: .None, tracks: tracks.clone(), continuation: continuation.clone() })
@@ -1812,9 +1711,9 @@ priv fn parse_playlist_with_header(root: std.json.Cursor, provider_id: str, is_c
     .Err(malformed("BROWSE_MALFORMED"))
 }
 
-priv fn parse_playlist_tracks(root: std.json.Cursor, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, description: Option<str>, track_count: Option<u64>, mut tracks: Vec<CatalogTrack>, continuation: Option<str>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
-    let description = description.clone()
+priv fn parse_playlist_tracks(root: std.json.Cursor, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, description_in: Option<str>, track_count: Option<u64>, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
+    let description = description_in.clone()
     let .Some(contents) = obj_field(root, "contents") else {
         return .Ok(CatalogPlaylistOutput { provider_id: provider_id.clone(), title: title.clone(), author: author.clone(), artwork_url: artwork_url.clone(), description: description.clone(), track_count: track_count, tracks: tracks.clone(), continuation: continuation.clone() })
     }
@@ -1842,9 +1741,9 @@ priv fn parse_playlist_tracks(root: std.json.Cursor, provider_id: str, title: st
     parse_playlist_sl(right_sl, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
 }
 
-priv fn parse_playlist_sl(sl: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
-    let description = description.clone()
+priv fn parse_playlist_sl(sl: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, description_in: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
+    let description = description_in.clone()
     let .Some(contents) = obj_field(sl, "contents") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
     let scanning = true
     while scanning {
@@ -1862,8 +1761,8 @@ priv fn parse_playlist_sl(sl: std.json.Cursor, defaults: TrackDefaults, mut trac
     finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation)
 }
 
-priv fn parse_playlist_section(section: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_section(section: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
     let .Some(shelf) = obj_field(section, "musicPlaylistShelfRenderer") else {
         let .Some(shelf2) = obj_field(section, "musicShelfRenderer") else {
             let .Some(ci) = obj_field(section, "continuationItemRenderer") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
@@ -1883,8 +1782,8 @@ priv fn parse_playlist_section(section: std.json.Cursor, defaults: TrackDefaults
     parse_playlist_shelf_contents(shelf, defaults, mut tracks, continuation, description, provider_id, title, author, artwork_url, track_count)
 }
 
-priv fn parse_playlist_shelf_contents(shelf: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
-    let continuation = continuation.clone()
+priv fn parse_playlist_shelf_contents(shelf: std.json.Cursor, defaults: TrackDefaults, mut tracks: Vec<CatalogTrack>, continuation_in: Option<str>, description: Option<str>, provider_id: str, title: str, author: Option<str>, artwork_url: Option<str>, track_count: Option<u64>) -> Result<CatalogPlaylistOutput, vehicoule.sdk.contract.PluginError> {
+    let continuation = continuation_in.clone()
     let .Some(contents) = obj_field(shelf, "contents") else { return finish_playlist(provider_id, title, author, artwork_url, description, track_count, tracks, continuation) }
     let scanning = true
     while scanning {
@@ -2021,8 +1920,7 @@ priv fn innertube_browse(fetch: HttpReq -> HttpRes, browse_id: Option<str>, cont
     let req = HttpReq { url: BROWSE_URL, method: "POST", headers_json: headers_json, body: std.bytes.of_str(body_json) }
     let res = fetch(req)
     if res.status < 200 || res.status >= 300 {
-        let body_str = std.text.from_utf8_slice(res.body.view_of()) catch { std.Malformed { .. } => "" }
-        return .Err(map_ytm_http_error(res.status, res.headers_json, body_str, now_epoch_secs))
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
     }
     if res.body.len() > MAX_HTTP_RESPONSE_BYTES {
         return .Err(vehicoule.sdk.contract.PluginError.transient("Catalog browse response exceeds the 2 MiB host cap").with_provider_code("BROWSE_TOO_LARGE"))

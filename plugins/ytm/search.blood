@@ -180,16 +180,12 @@ priv fn search_normalize_hl(locale: Option<str>) -> str {
     if locale is .Some(loc) {
         let trimmed = loc.trim()
         if !trimmed.is_empty() && trimmed.len() <= 16 {
-            let valid = true
-            for i in 0..trimmed.len() {
+            let valid = for i in 0..trimmed.len() {
                 let b = trimmed.byte(i)
                 let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
                     || (b >= '0' && b <= '9') || b == '-'
-                if !ok {
-                    valid = false
-                    break
-                }
-            }
+                if !ok { break false }
+            } else { true }
             if valid { return trimmed }
         }
     }
@@ -326,6 +322,8 @@ priv fn search_raw_to_item(move raw: SearchRawItem) -> SearchItem {
 }
 
 priv fn search_raw_to_candidate(move raw: SearchRawItem) -> TrackCandidate {
+    let explicit_badge = raw.explicit is .Some(true)
+    let is_video = raw.kind == "video"
     TrackCandidate {
         provider_id: raw.id,
         title: raw.title,
@@ -335,6 +333,7 @@ priv fn search_raw_to_candidate(move raw: SearchRawItem) -> TrackCandidate {
         isrc: .None,
         explicit: raw.explicit,
         artwork_url: raw.artwork_url,
+        edition_hints: extract_edition_hints(raw.title, explicit_badge, is_video, .None),
     }
 }
 
@@ -445,14 +444,10 @@ priv fn search_parse_subtitle_runs(renderer: std.json.Cursor, kind: str) -> Sear
                                 duration_ms = .Some(ms)
                             } else if kind == "album" && year is .None && text.len() == 4 {
                                 // For albums, a bare 4-digit run after the artist is the year.
-                                let all_digits = true
-                                for i in 0..text.len() {
+                                let all_digits = for i in 0..text.len() {
                                     let b = text.byte(i)
-                                    if b < '0' || b > '9' {
-                                        all_digits = false
-                                        break
-                                    }
-                                }
+                                    if b < '0' || b > '9' { break false }
+                                } else { true }
                                 if all_digits {
                                     year = .Some(text)
                                 }
