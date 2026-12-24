@@ -13,7 +13,7 @@ Blood port of `org.vehicoule.lrclib` **v0.3.0** (Contract `1.0`, capability `lyr
 
 ## Behavior (mirrors the Rust reference unless noted)
 
-- `method: "lyrics"` → `GET https://lrclib.net/api/get?track_name=…&artist_name=…[&album_name=…][&duration=…]` with the Rust `percent_encode` rules (unreserved ASCII passes, space → `+`, else `%XX` uppercase), `User-Agent: Vehicoule-LRCLIB/0.3.0 (Vehicoule)`, `Accept: application/json`. The query carries `artists[0]`; `duration` is `(ms + 500) / 1000` only within 1..=3600 s.
+- `method: "lyrics"` → `GET https://lrclib.net/api/get?track_name=…&artist_name=…[&album_name=…][&duration=…]` with the Rust `percent_encode` rules (unreserved ASCII passes, space → `+`, else `%XX` uppercase), `User-Agent: Vehicoule-LRCLIB/0.3.1 (Vehicoule)`, `Accept: application/json`. The query carries `artists[0]`; `duration` is `(ms + 500) / 1000` only within 1..=3600 s.
 - **G1/C2 album-retry**: a `404` when an album was supplied retries **exactly once** without `album_name` (duration and metadata guards kept); the retry's outcome is returned as-is, so the pair never exceeds two requests.
 - **R1 multi-artist validation** (fix vs the reference): ALL requested artists (non-blank after trim) are validated against the response artist's `credits()` decomposition; any mismatch rejects the record as `no_match` / `ARTIST_MISMATCH`.
 - Error table: `404` → `no_match` (+ vetted upstream `name` like `TrackNotFound`, else `HTTP_404`), `429` → `rate_limited` + `retryAfterMs` from `Retry-After` (delta-seconds or IMF-fixdate vs `Date`, capped at 3 600 000 ms), `400` → `unsupported_format`, `401`/`403` → `unavailable`, `5xx` → `transient` (+ `retryAfterMs` when present), transport failure / malformed body → `transient` (`LRCLIB_DECODE` / `LRCLIB_TOO_LARGE`) — never an empty `ok`.
@@ -25,11 +25,11 @@ Blood port of `org.vehicoule.lrclib` **v0.3.0** (Contract `1.0`, capability `lyr
 
 ```sh
 ./build.sh                     # builds lrclib.wasm + preflight checks
-blood test plugins/lrclib/     # 26 plugin tests (+ 27 SDK tests at workspace scope)
+blood test plugins/lrclib/     # plugin tests (workspace `blood test` covers sdk + all plugins)
 blood check && blood lint      # finish gate
 ```
 
-Conformance: stage `lrclib.wasm` as `dist/org.vehicoule.lrclib-0.3.0.wasm` with a `stage.json` entry (sha256 + size of the built module) and run the real wasmi runner — it reads `conformance/fixtures/lrclib/recorded.json` from its own repo (byte-identical to this repo's copy):
+Conformance: stage `lrclib.wasm` as `dist/org.vehicoule.lrclib-0.3.1.wasm` with a `stage.json` entry (sha256 + size of the built module) and run the real wasmi runner — it reads `conformance/fixtures/lrclib/recorded.json` from its own repo (byte-identical to this repo's copy):
 
 ```sh
 cargo run --manifest-path /Users/btw/Developer/vehicoule-plugins/conformance/runner/Cargo.toml -- --stage <stage_dir>

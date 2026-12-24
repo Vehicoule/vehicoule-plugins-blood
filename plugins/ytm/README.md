@@ -1,20 +1,28 @@
 # `plugins/ytm/` — YouTube Music plugin (Blood)
 
-Blood port of `org.vehicoule.ytm` from the Rust reference in `vehicoule-plugins/plugins/ytm/`, built on top of [`../../sdk/`](../../sdk/). Wave 2 adds the shared foundation (`common.blood`) that the four parallel Wave 2 modules (`search.blood`, `resolve.blood`, `catalog.blood`, `candidates.blood` + `web_recovery.blood`) import.
+Blood port of `org.vehicoule.ytm` v0.5.0 (Contract `1.0`/`1.1`/`1.2`) from the Rust reference in `vehicoule-plugins/plugins/ytm/`, built on top of [`../../sdk/`](../../sdk/). The guest exposes the single `vehicoule_invoke` export with `extism:host/env` imports only (no WASI).
 
 ## Files
 
 | File | Role |
 |---|---|
-| `common.blood` | Shared constants (URLs, client versions, UAs, field masks, browse IDs, bounds — all verbatim from the Rust reference), wire output structs (`TrackCandidate`, `SearchItem`, `CatalogItemRef`, `CatalogNavButton`, `CatalogShelf`), `VisitorState` + `should_refresh_visitor` (R2), safe JSON traversal helpers (`obj_field`, `arr_at`, `str_field`, `u64_field`, `runs_text`, `best_thumbnail`), pure helpers (`parse_duration_ms`, `ascii_lower`, `url_encode`, `json_escape`), `map_ytm_http_error`, injectable HTTP types (`HttpReq`/`HttpRes`), production HTTP wrappers (`innertube_post_json`, `innertube_get`), Innertube payload builders (`web_remix_context`, `visionos_context`, `android_vr_context`, `web_context`), and `extract_visitor_data_from_sw_js`. |
-| `common_tests.blood` | 47 unit tests covering all of the above. |
-| `package.blood` | Package manifest: depends on `vehicoule-plugin-sdk` with `allow_ffi`, declares the `vehicoule_invoke` export symbol. |
+| `common.blood` | Shared constants (URLs, client versions, UAs, field masks, browse IDs, bounds), wire output structs (`TrackCandidate` with `editionHints`, `SearchItem`, `CatalogItemRef`, `CatalogNavButton`, `CatalogShelf`), `VisitorState` + `should_refresh_visitor` (R2), safe JSON traversal helpers, pure helpers (`parse_duration_ms`, `ascii_lower`, `url_encode`, `json_escape`), `map_ytm_http_error`, injectable HTTP types/wrappers and Innertube payload builders. |
+| `search.blood` | Multi-kind InnerTube search (songs, videos, albums, artists, playlists), merging and bounded decoding. |
+| `resolve.blood` | Stream resolution (`visionOS` / `android_vr` clients) and playback URL extraction. |
+| `catalog.blood` | Home shelves, Explore, Moods & Genres, category and collection-ID browsing. |
+| `candidates.blood` | Playback candidate search and `lyricsSearch` support. |
+| `web_recovery.blood` | Bounded web fallback recovery for filtered collections. |
+| `ytm.blood` | Manifest + wire-version-gated method dispatcher (1.0/1.1/1.2) + instance-scoped visitor state via `state.c`. |
+| `state.c` | C static buffer in wasm linear memory preserving `VisitorState` across calls on one instance. |
+| `*_tests.blood` | Unit suites for each module (`common_tests`, `search_tests`, `resolve_tests`, `catalog_tests`, `candidates_tests`, `web_recovery_tests`, `wire_id_tests`, `ytm_tests`). |
+| `package.blood` | Package manifest: depends on `vehicoule-plugin-sdk` with `allow_ffi`, declares the `vehicoule_invoke` and `ytm_state_*` exports. |
+| `build.sh` | Builds `ytm.wasm` (wasm32-unknown-unknown, `BLOOD_CPU=-mno-simd128`) and verifies the preflight surface. |
 
-## HTTP response size cap (2 MiB)
+## HTTP response cap (4 MiB)
 
-The SDK's `http_request` (`sdk/extism.blood`) refuses any response body over `MAX_HTTP_RESPONSE` (**2 MiB**) by returning `.None`. Live `FEmusic_moods_and_genres_category` browse responses can exceed 2 MiB. The production fetch wrappers (`innertube_post_json`, `innertube_get`) map that case — and transport failures — to `HttpRes.status == 0`, which `map_ytm_http_error` turns into a clean typed `transient` error with `provider_code: "HTTP_TRANSPORT"`. **Never a crash, never an empty `ok`.**
+The shared SDK `http_request` (`sdk/extism.blood`) returns `.None` for any response body over `MAX_HTTP_RESPONSE_BYTES` (**4 MiB**). The production fetch wrappers (`innertube_post_json`, `innertube_get`) map that case and transport failures to `HttpRes.status == 0`, which `map_ytm_http_error` turns into a typed `transient` error (`provider_code: "HTTP_TRANSPORT"`) — never a crash and never an empty `ok`.
 
-Plugin-level response caps below the 2 MiB host cap provide more specific error codes:
+Plugin-level response caps below the host cap provide more specific error codes:
 
 | Cap | Constant | Provider code when exceeded |
 |---|---|---|
@@ -28,7 +36,7 @@ Plugin-level response caps below the 2 MiB host cap provide more specific error 
 
 | HTTP status | Code | providerCode | retryAfterMs |
 |---|---|---|---|
-| `0` (transport / over 2 MiB cap) | `transient` | `HTTP_TRANSPORT` | — |
+| `0` (transport / over 4 MiB cap) | `transient` | `HTTP_TRANSPORT` | — |
 | `400` | `unsupported_format` | `HTTP_400` | — |
 | `401` | `unavailable` | `HTTP_401` | — |
 | `403` | `unavailable` | `HTTP_403` | — |
@@ -38,17 +46,20 @@ Plugin-level response caps below the 2 MiB host cap provide more specific error 
 | `5xx` | `transient` | `HTTP_<status>` | from `Retry-After` when present |
 | other | `transient` | `HTTP_<status>` | — |
 
-Note: the Rust reference maps `404` to `unavailable`; the Blood port maps it to `no_match` per the Wave 2 spec.
-
 ## R2 visitorData refresh discipline
 
 `should_refresh_visitor(cached, err)` returns `true` only when the visitorData was cached **and** the error's `provider_code` is `LOGIN_REQUIRED`, `HTTP_400`, or `HTTP_403`. Refresh happens at most once per resolve. A fresh (not-yet-cached) visitorData never triggers a refresh, and neither do other codes (`HTTP_404`, `HTTP_429`, `HTTP_5xx`).
 
+## Compatibility notes
+
+- Wire dispatch accepts `1.0`, `1.1` and the additive `1.2` draft (`MAX_MINOR = CONTRACT_MINOR_1_2`); older versions report `unsupported_format` for version-gated methods.
+- `TrackCandidate` serializes `editionHints` matching the Rust reference schema.
+- `MAX_BROWSE_RESPONSE_BYTES` bounds large category/collection browse responses; collection IDs are requested and recovered through renderer endpoints with provider identity preserved.
+
 ## Build, test, verify
 
 ```sh
-blood test plugins/ytm/     # 47 common tests (+ 53 existing at workspace scope)
-blood check && blood lint   # finish gate
+./build.sh                      # builds ytm.wasm + preflight checks
+blood test plugins/ytm/         # plugin suite (workspace `blood test`: 379 passed)
+blood check && blood lint       # finish gate
 ```
-
-Wave 2 modules (`search.blood`, `resolve.blood`, `catalog.blood`, `candidates.blood`, `web_recovery.blood`) will be added in the 4-way parallel fan-out on top of this foundation. Each module follows the Wave 1E injectable-fetch pattern: pure operations take a `fetch: HttpReq -> HttpRes` closure; the production wrapper (`needs { Host }`) passes `innertube_post_json` / `innertube_get`.
