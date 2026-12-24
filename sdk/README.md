@@ -1,6 +1,6 @@
 # `sdk/` — Blood plugin SDK
 
-Shared Blood modules that every Vehicoule plugin links against. Pinned to Blood **0.0.21** via the root `workspace.blood` (`toolchain: "0.0.21"`; the pin is root-only once a workspace exists, so it moved out of `package.blood` in Wave 1E); bumping to 0.0.22 is a one-line change.
+Shared Blood modules that every Vehicoule plugin links against. Pinned to Blood **0.0.22** via the root `workspace.blood` (`toolchain: "0.0.22"`; the pin is root-only once a workspace exists, so it moved out of `package.blood` in Wave 1E).
 
 ## Files
 
@@ -12,7 +12,7 @@ Shared Blood modules that every Vehicoule plugin links against. Pinned to Blood 
 | `contract_tests.blood` | 27 unit tests covering retry-after parsing, version negotiation, envelope formatting, `non_null` vs absent, error code wire strings, and boundary checks. Run: `blood test sdk/`. |
 | `smoke_manifest.blood` | Minimal manifest-only plugin exporting `vehicoule_invoke`. Responds to `method: "manifest"`, rejects everything else with `unsupported_format`. Used to prove the SDK passes the real wasmi conformance runner. |
 | `build.sh` | Builds the smoke plugin to `wasm32-unknown-unknown` with `BLOOD_CPU=-mno-simd128` and verifies the preflight import/export surface. Discovers `BLOOD_CC`/`BLOOD_WASM_LD` from the environment or common paths. |
-| `package.blood` | Package manifest: `toolchain: "0.0.21"`, FFI symbols + `c_sources: ["host.c"]`. |
+| `package.blood` | Package manifest: FFI symbols + `c_sources: ["host.c"]` (no `toolchain` — root-only in a workspace). |
 
 ## Build recipe
 
@@ -40,7 +40,7 @@ cargo run -p vehicoule-conformance --manifest-path /Users/btw/Developer/vehicoul
 
 The 6 checks: preflight, manifest bootstrap, 3x bad-version rejection (`2.0`, `1.00`, `1`), unknown-method rejection.
 
-## Blood 0.0.21 wasm32 quirks (for Wave 1E/2)
+## Blood 0.0.22 wasm32 quirks (for Wave 1E/2)
 
 - **C symbol collisions**: wrapper names like `free`/`alloc` collide with compiler-rt builtins at wasm link time. Use a prefix (`vpl_*`).
 - **`#ifdef __wasm__` guard**: `__attribute__((import_module))` only applies to wasm targets; native `blood test` builds need no-op stubs behind `#ifdef __wasm__`.
@@ -68,3 +68,9 @@ The 6 checks: preflight, manifest bootstrap, 3x bad-version rejection (`2.0`, `1
 - **`std.f64.to_u64()` is a wasm cast intrinsic**: it traps on NaN/out-of-range instead of saturating like Rust's `as`. Guard (`is_finite && 0.0 <= d <= max`) BEFORE casting, in the same order as the Rust filter.
 - **SDK `http_request` caps responses at 2 MiB** (`MAX_HTTP_RESPONSE`) returning `.None`; a plugin-level smaller cap (LRCLIB's 1 MiB → `LRCLIB_TOO_LARGE`) still applies below that. Above 2 MiB the error is the SDK's generic transient without a providerCode.
 - **`blood test` at workspace scope runs every member's tests** (running from `plugins/lrclib/` also ran the SDK's 27 tests).
+
+### Wave 2.0 additions (0.0.21 → 0.0.22 bump)
+
+- **`sealed_field_read`** (new in 0.0.22): reading a `priv`-sealed field from outside the type's realm is now a check error. Fix: read through a `pub` accessor in the type's own namespace. No impact on this repo's existing code (all cross-file access goes through `pub` items or same-namespace `priv`).
+- **No `+` on `str`**: string concatenation with `+` is refused; use interpolation `"${a}${b}"`, `std.text.join`, or `push` on an owned copy. (Already a 0.0.21 quirk; enforced more strictly in 0.0.22.)
+- **Integer overflow traps**: arithmetic overflow is a trap, not a wrap. Score-packing tricks like `flag * u64::MAX + area` overflow; use explicit multi-field comparison instead.

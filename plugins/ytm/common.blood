@@ -1,0 +1,609 @@
+namespace vehicoule.plugins.ytm
+
+// Shared foundation for the org.vehicoule.ytm Blood port (Wave 2).
+//
+// Every Wave 2 module (search.blood, resolve.blood, catalog.blood,
+// candidates.blood, web_recovery.blood) imports from this file. All constants
+// mirror the Rust reference at vehicule-plugins/plugins/ytm/src/lib.rs,
+// catalog.rs and web_recovery.rs verbatim.
+//
+// HTTP response size cap: the SDK's `http_request` (sdk/extism.blood) refuses
+// any response body over MAX_HTTP_RESPONSE (2 MiB) by returning .None. Live
+// `FEmusic_moods_and_genres_category` browse responses can exceed 2 MiB; the
+// production fetch wrapper maps that case (and transport failures) to
+// `HttpRes.status == 0`, which `map_ytm_http_error` turns into a clean typed
+// `transient` error — never a crash and never an empty `ok`.
+
+// ---- URLs -------------------------------------------------------------------
+
+pub const SEARCH_URL: str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+pub const BROWSE_URL: str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+pub const PLAYER_URL: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+pub const SW_JS_DATA_URL: str = "https://www.youtube.com/sw.js_data"
+pub const WEB_SEARCH_URL: str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+
+// ---- Client versions (verbatim from the Rust reference) ----------------------
+
+pub const WEB_REMIX_VERSION: str = "1.20250219.01.00"
+pub const WEB_VERSION: str = "2.20261121.01.00"
+pub const VISIONOS_VERSION: str = "1.02"
+pub const ANDROID_VR_VERSION: str = "1.65.10"
+
+// ---- User-Agent strings (verbatim) -------------------------------------------
+
+pub const SAFARI_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+pub const ANDROID_VR_UA: str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+// ---- Origins ------------------------------------------------------------------
+
+pub const MUSIC_ORIGIN: str = "https://music.youtube.com"
+pub const WEB_ORIGIN: str = "https://www.youtube.com"
+
+// ---- Innertube client names and numeric IDs -----------------------------------
+
+pub const WEB_REMIX_CLIENT_NAME: str = "WEB_REMIX"
+pub const WEB_REMIX_CLIENT_ID: str = "67"
+pub const WEB_CLIENT_NAME: str = "WEB"
+pub const WEB_CLIENT_ID: str = "1"
+pub const VISIONOS_CLIENT_NAME: str = "VISIONOS"
+pub const VISIONOS_CLIENT_ID: str = "101"
+pub const ANDROID_VR_CLIENT_NAME: str = "ANDROID_VR"
+pub const ANDROID_VR_CLIENT_ID: str = "28"
+
+// ---- Search params (verbatim) --------------------------------------------------
+
+pub const SONG_SEARCH_PARAMS: str = "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
+pub const VIDEO_SEARCH_PARAMS: str = "EgWKAQIQAWoKEAMQBBAJEAoQBRAV"
+
+// ---- X-Goog-FieldMask values (verbatim) ----------------------------------------
+
+pub const SEARCH_FIELD_MASK: str = "contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicShelfRenderer.contents.musicResponsiveListItemRenderer(flexColumns.musicResponsiveListItemFlexColumnRenderer.text.runs(text,navigationEndpoint(browseEndpoint.browseEndpointContextSupportedConfigs,watchEndpoint.watchEndpointMusicSupportedConfigs.watchEndpointMusicConfig.musicVideoType)),playlistItemData.videoId,badges.musicInlineBadgeRenderer.icon.iconType,thumbnail.musicThumbnailRenderer.thumbnail.thumbnails(url,width,height))"
+pub const PLAYER_FIELD_MASK: str = "playabilityStatus(status),streamingData(adaptiveFormats(itag,url,mimeType,bitrate,contentLength))"
+pub const WEB_SEARCH_FIELD_MASK: str = "contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents.itemSectionRenderer.contents.videoRenderer(videoId,title.runs.text,lengthText.simpleText)"
+
+// ---- Browse IDs -----------------------------------------------------------------
+
+pub const HOME_BROWSE_ID: str = "FEmusic_home"
+pub const EXPLORE_BROWSE_ID: str = "FEmusic_explore"
+pub const MOODS_GENRES_BROWSE_ID: str = "FEmusic_moods_and_genres"
+
+// ---- Input and response bounds (verbatim from the Rust reference) ---------------
+
+pub const MAX_QUERY_BYTES: u64 = 512
+pub const MAX_TEXT_BYTES: u64 = 512
+pub const MAX_ARTISTS: u64 = 16
+pub const MAX_URL_BYTES: u64 = 8192
+pub const MAX_VISITOR_DATA_BYTES: u64 = 2048
+pub const MAX_SW_JS_DATA_BYTES: u64 = 65536
+pub const MAX_SEARCH_RESPONSE_BYTES: u64 = 524288
+pub const MAX_PLAYER_RESPONSE_BYTES: u64 = 524288
+pub const MAX_BROWSE_RESPONSE_BYTES: u64 = 1048576
+pub const MAX_WEB_BYTES: u64 = 65536
+pub const MAX_CANDIDATE_SEARCH_CALLS: u64 = 4
+pub const SEARCH_SHELF_LIMIT: u64 = 50
+pub const MAX_ID_BYTES: u64 = 128
+pub const MAX_LOCALE_BYTES: u64 = 32
+pub const MAX_CONTINUATION_BYTES: u64 = 2048
+pub const MAX_DESC_BYTES: u64 = 4096
+pub const TARGET_ARTWORK_PX: u64 = 1200
+
+/// The SDK/host HTTP response cap (sdk/extism.blood MAX_HTTP_RESPONSE).
+/// Responses over this size are refused by the host and surface as
+/// `HttpRes.status == 0` from the production fetch wrapper.
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 2097152
+
+// ---- Wire output structs ---------------------------------------------------------
+//
+// Optional fields use `@std.Json(omit_empty: true)` so they are omitted rather
+// than emitted as explicit `null` (canonical JSON profile, CONTRACT.md notice).
+
+/// A track candidate returned by `candidates` / `lyricsSearch` / `search`.
+/// Mirrors the Rust `TrackCandidate` (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TrackCandidate {
+    pub provider_id: str
+    pub title: str
+    pub artists: Vec<str>
+    @std.Json(omit_empty: true)
+    pub album: Option<str>
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64>
+    @std.Json(omit_empty: true)
+    pub isrc: Option<str>
+    @std.Json(omit_empty: true)
+    pub explicit: Option<bool>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+}
+
+/// A multi-kind search result item (`track` / `album` / `artist` / `playlist`).
+/// Mirrors the Rust `SearchItem` (CONTRACT.md §5).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchItem {
+    pub kind: str
+    pub id: str
+    pub title: str
+    @std.Json(omit_empty: true)
+    pub subtitle: Option<str>
+    pub artists: Vec<str>
+    @std.Json(omit_empty: true)
+    pub album: Option<str>
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64>
+    @std.Json(omit_empty: true)
+    pub year: Option<str>
+    @std.Json(omit_empty: true)
+    pub item_count: Option<u64>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub browse_id: Option<str>
+}
+
+/// A reference to a catalog item within a shelf (CONTRACT.md §5 catalog 1.1+).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogItemRef {
+    pub kind: str
+    pub id: str
+    pub title: str
+    @std.Json(omit_empty: true)
+    pub subtitle: Option<str>
+    @std.Json(omit_empty: true)
+    pub artwork_url: Option<str>
+    @std.Json(omit_empty: true)
+    pub browse_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub params: Option<str>
+}
+
+/// A navigation button on a catalog shelf, for live-verified
+/// `FEmusic_explore` & `FEmusic_moods_and_genres` entries
+/// (`musicNavigationButtonRenderer` with `clickCommand.browseEndpoint` and
+/// `solid.leftStripeColor`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogNavButton {
+    pub label: str
+    @std.Json(omit_empty: true)
+    pub color_argb: Option<u64>
+    pub browse_id: str
+    @std.Json(omit_empty: true)
+    pub params: Option<str>
+}
+
+/// A catalog shelf (CONTRACT.md §5 catalog 1.1+), extended with navigation
+/// buttons for the explore / moods-and-genres browse surfaces.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CatalogShelf {
+    pub title: str
+    @std.Json(omit_empty: true)
+    pub shelf_id: Option<str>
+    pub items: Vec<CatalogItemRef>
+    pub buttons: Vec<CatalogNavButton>
+}
+
+// ---- Visitor state (R2) -----------------------------------------------------------
+
+/// Cached visitorData for the plugin instance. The host resets Extism buffers
+/// between invocations but in-instance state persists for the instance
+/// lifetime (CONTRACT.md §2). Wave 2 modules thread this through their
+/// injectable-fetch operations instead of using a global.
+pub struct VisitorState {
+    pub visitor_data: Option<str>
+}
+
+/// R2: refresh the cached visitorData at most once per resolve, and only when
+/// the cached value was rejected with `LOGIN_REQUIRED`, `HTTP_400`, or
+/// `HTTP_403`. A fresh (not-yet-cached) visitorData never triggers a refresh,
+/// and neither do other error codes (e.g. `HTTP_404`).
+pub fn should_refresh_visitor(cached: bool, err: vehicoule.sdk.contract.PluginError) -> bool {
+    if !cached { return false }
+    match err.provider_code {
+        .Some(code) => code == "LOGIN_REQUIRED" || code == "HTTP_400" || code == "HTTP_403"
+        .None => false
+    }
+}
+
+// ---- Injectable HTTP ---------------------------------------------------------------
+//
+// Wave 1E pattern: the pure operation takes a `fetch` closure so unit tests
+// script the HTTP layer without `Host`. The production wrapper (needs { Host })
+// passes a closure that calls `innertube_post_json` / the SDK's http_request.
+
+/// One outgoing HTTP request for the injectable fetch.
+pub struct HttpReq {
+    pub url: str
+    pub method: str
+    /// JSON object of request headers, e.g. `{"Content-Type":"application/json"}`.
+    pub headers_json: str
+    pub body: Vec<u8>
+}
+
+/// One incoming HTTP response for the injectable fetch.
+///
+/// `status == 0` means the host returned no usable response: either a
+/// transport-level failure or the response body exceeded the SDK's
+/// `MAX_HTTP_RESPONSE` (2 MiB) cap. `map_ytm_http_error` maps status 0 to a
+/// clean `transient` error.
+pub struct HttpRes {
+    pub status: u64
+    pub headers_json: str
+    pub body: Vec<u8>
+}
+
+// ---- JSON traversal helpers (safe optional chaining, no trapping) ------------------
+
+/// Safe optional object-field access: returns `.None` when the field is
+/// absent, explicit `null`, or the cursor is malformed — never traps.
+pub fn obj_field(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    let field = c.get_field(name) catch { std.json.Bad { .. } => return .None }
+    let .Some(fc) = field else { return .None }
+    let k = fc.kind() catch { std.json.Bad { .. } => return .None }
+    if k == .Null { return .None }
+    .Some(fc)
+}
+
+/// Safe optional array-element access by 0-based index. Returns `.None` when
+/// the index is out of bounds or the cursor is malformed — never traps.
+pub fn arr_at(c: std.json.Cursor, idx: u64) -> Option<std.json.Cursor> {
+    let elem = c.index(idx) catch { std.json.Bad { .. } => return .None }
+    .Some(elem)
+}
+
+/// Safe optional string field: `.None` when absent, null, wrong type, or
+/// malformed — never traps.
+pub fn str_field(c: std.json.Cursor, name: str) -> Option<str> {
+    let .Some(fc) = obj_field(c, name) else { return .None }
+    let s = fc.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+/// Safe optional u64 field: `.None` when absent, null, wrong type, or
+/// malformed — never traps.
+pub fn u64_field(c: std.json.Cursor, name: str) -> Option<u64> {
+    let .Some(fc) = obj_field(c, name) else { return .None }
+    let v = fc.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+/// Joins `.runs[].text` of a TextRuns-shaped cursor into a single string.
+/// Returns an empty string when the cursor has no usable runs.
+pub fn runs_text(c: std.json.Cursor) -> str {
+    let .Some(runs) = obj_field(c, "runs") else { return "" }
+    let out = std.text.with_capacity(64)
+    let scanning = true
+    while scanning {
+        let next = runs.next_elem() catch { std.json.Bad { .. } => return out }
+        if next is .Some(elem) {
+            let text = str_field(elem, "text")
+            if text is .Some(t) { out.push(t) }
+        } else {
+            scanning = false
+        }
+    }
+    out
+}
+
+/// Picks the widest thumbnail URL from a `.thumbnails[]` array cursor.
+/// Prefers square thumbnails, then largest width*height (mirrors the Rust
+/// `extract_artwork_url` ordering). Returns `.None` when no https URL exists.
+pub fn best_thumbnail(c: std.json.Cursor) -> Option<str> {
+    let .Some(thumbs) = obj_field(c, "thumbnails") else { return .None }
+    let best_url: Option<str> = .None
+    let best_is_square: u64 = 0
+    let best_area: u64 = 0
+    let scanning = true
+    while scanning {
+        let next = thumbs.next_elem() catch { std.json.Bad { .. } => return best_url }
+        if next is .Some(elem) {
+            let url = str_field(elem, "url")
+            let w = u64_field(elem, "width") ?? 0
+            let h = u64_field(elem, "height") ?? 0
+            if url is .Some(u) {
+                if u.starts_with("https://") {
+                    let is_square: u64 = if w > 0 && w == h { 1 } else { 0 }
+                    let area = w * h
+                    let better = best_url is .None
+                        || is_square > best_is_square
+                        || (is_square == best_is_square && area > best_area)
+                    if better {
+                        best_url = .Some(u)
+                        best_is_square = is_square
+                        best_area = area
+                    }
+                }
+            }
+        } else {
+            scanning = false
+        }
+    }
+    best_url
+}
+
+// ---- Pure helpers --------------------------------------------------------------------
+
+/// Parses a duration string like `"3:45"` or `"1:02:03"` into milliseconds.
+/// Returns `.None` for empty input, fewer than 2 components, more than 3
+/// components, non-numeric components, or overflow (mirrors the Rust
+/// `parse_duration_ms`).
+pub fn parse_duration_ms(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let total: u64 = 0
+    for p in parts {
+        if p.is_empty() { return .None }
+        let n = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        total = total * 60 + n
+    }
+    .Some(total * 1000)
+}
+
+/// ASCII-only lowercase (mirrors Rust's `to_ascii_lowercase`).
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_scalar((b + 32).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    out
+}
+
+/// Percent-encodes one query component like the Rust reference: unreserved
+/// ASCII (alphanumerics and - _ . ~) pass through, space becomes '+', every
+/// other UTF-8 byte becomes %XX with uppercase hex.
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.text.with_capacity(s.len() + 16)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(hex.byte(((b >> 4) & 0xF).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(hex.byte((b & 0xF).to_u64()).to_u32()))
+        }
+    }
+    out
+}
+
+/// Escapes a string for inclusion in a JSON string literal (without the
+/// surrounding quotes). Handles `"`, `\`, and the standard control escapes.
+pub fn json_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push(std.text.from_scalar(hex.byte(((b >> 4) & 0xF).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(hex.byte((b & 0xF).to_u64()).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    out
+}
+
+// ---- HTTP error mapping -----------------------------------------------------------------
+//
+// Mirrors the Rust `map_http_status` (ytm/src/lib.rs) with the Blood-port
+// adjustment that 404 maps to `no_match` (the Rust reference maps 404 to
+// `unavailable`; the Blood port treats a missing item as `no_match` per the
+// Wave 2 spec).
+
+/// Finds a response header value by case-insensitive name in the headers JSON
+/// object the host returns from http_headers.
+priv fn find_header(headers_json: str, name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(headers_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let found: Option<str> = .None
+    let scanning = true
+    while scanning {
+        let next = c.next_field() catch { std.json.Bad { .. } => return .None }
+        if next is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => return .None }
+            if std.text.eq_ignore_ascii_case(key, name) {
+                let v = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+                found = .Some(v)
+                scanning = false
+            }
+        } else {
+            scanning = false
+        }
+    }
+    found
+}
+
+/// Parses Retry-After from the response headers (delta-seconds, or an
+/// IMF-fixdate measured against the Date header), capped at 3_600_000 ms.
+priv fn retry_after_ms_from(headers_json: str, now_epoch_secs: Option<i64>) -> Option<u64> {
+    let value = find_header(headers_json, "retry-after")
+    let .Some(v) = value else { return .None }
+    let now: Option<i64> = now_epoch_secs
+    if now is .None {
+        let date = find_header(headers_json, "date")
+        if date is .Some(d) {
+            now = vehicoule.sdk.contract.parse_imf_fixdate(d)
+        }
+    }
+    vehicoule.sdk.contract.parse_retry_after_ms(v, now)
+}
+
+/// Maps a YTM Innertube HTTP failure to the shared error table.
+///
+/// - `429` → `rate_limited` + `provider_code: "HTTP_429"` + `retry_after_ms`
+/// - `400` → `unsupported_format` + `provider_code: "HTTP_400"`
+/// - `401`/`403` → `unavailable` + `provider_code: "HTTP_401"`/`"HTTP_403"`
+/// - `404` → `no_match` + `provider_code: "HTTP_404"`
+/// - `410` → `unavailable` + `provider_code: "HTTP_410"`
+/// - `5xx` → `transient` + `provider_code: "HTTP_<status>"` + optional `retry_after_ms`
+/// - `0` (transport failure / response over the 2 MiB SDK cap) → `transient`
+///   + `provider_code: "HTTP_TRANSPORT"`
+/// - anything else → `transient` + `provider_code: "HTTP_<status>"`
+pub fn map_ytm_http_error(status: u64, headers_json: str, body: str, now_epoch_secs: Option<i64>) -> vehicoule.sdk.contract.PluginError {
+    let provider_code = "HTTP_$status"
+    if status == 0 {
+        return vehicoule.sdk.contract.PluginError.transient("YouTube Music request failed: no usable response (transport error or response over the 2 MiB host cap)")
+            .with_provider_code("HTTP_TRANSPORT")
+    }
+    let detail = "YouTube Music returned HTTP $status"
+    let retry_after = retry_after_ms_from(headers_json, now_epoch_secs)
+    if status == 429 {
+        vehicoule.sdk.contract.PluginError.rate_limited(detail.clone(), retry_after).with_provider_code(provider_code)
+    } else if status == 400 {
+        vehicoule.sdk.contract.PluginError.unsupported(detail.clone()).with_provider_code(provider_code)
+    } else if status == 401 || status == 403 {
+        vehicoule.sdk.contract.PluginError.unavailable(detail.clone()).with_provider_code(provider_code)
+    } else if status == 404 {
+        vehicoule.sdk.contract.PluginError.no_match(detail.clone()).with_provider_code(provider_code)
+    } else if status == 410 {
+        vehicoule.sdk.contract.PluginError.unavailable(detail.clone()).with_provider_code(provider_code)
+    } else if status >= 500 && status <= 599 {
+        let e = vehicoule.sdk.contract.PluginError.transient(detail.clone())
+        e.retry_after_ms = retry_after
+        e.with_provider_code(provider_code)
+    } else {
+        vehicoule.sdk.contract.PluginError.transient(detail.clone()).with_provider_code(provider_code)
+    }
+}
+
+// ---- Innertube HTTP (production, needs Host) -----------------------------------------------
+
+/// Issues one Innertube POST through the host. Builds the `http_request` meta
+/// JSON from the URL and headers, sends `body_json` as the request body, and
+/// returns the raw `HttpRes`. Returns `HttpRes.status == 0` when the host
+/// returns no usable response (transport failure or response over the SDK's
+/// 2 MiB `MAX_HTTP_RESPONSE` cap).
+pub fn innertube_post_json(url: str, headers_json: str, body_json: str) -> HttpRes needs { vehicoule.sdk.extism.Host } {
+    let meta = "{\"url\":\"$url\",\"method\":\"POST\",\"headers\":$headers_json}"
+    let body_bytes = std.bytes.of_str(body_json)
+    let resp_opt = vehicoule.sdk.extism.http_request(meta, body_bytes.view_of())
+    match resp_opt {
+        .Some(resp) => HttpRes {
+            status: resp.status.to_u64(),
+            headers_json: resp.headers_json,
+            body: resp.body,
+        }
+        .None => HttpRes {
+            status: 0,
+            headers_json: "{}",
+            body: Vec.new<u8>(),
+        }
+    }
+}
+
+/// Issues one GET through the host (used for `/sw.js_data`). Same status-0
+/// convention as `innertube_post_json`.
+pub fn innertube_get(url: str, headers_json: str) -> HttpRes needs { vehicoule.sdk.extism.Host } {
+    let meta = "{\"url\":\"$url\",\"method\":\"GET\",\"headers\":$headers_json}"
+    let resp_opt = vehicoule.sdk.extism.http_request(meta, [])
+    match resp_opt {
+        .Some(resp) => HttpRes {
+            status: resp.status.to_u64(),
+            headers_json: resp.headers_json,
+            body: resp.body,
+        }
+        .None => HttpRes {
+            status: 0,
+            headers_json: "{}",
+            body: Vec.new<u8>(),
+        }
+    }
+}
+
+// ---- Innertube payload builders (verbatim from the Rust reference) ---------------------
+
+/// Builds the `context.client` object for a WEB_REMIX Innertube call
+/// (search / browse). `visitor_data` is included only when `.Some`.
+/// `hl` and `gl` are the host language and geo region.
+pub fn web_remix_context(visitor_data: Option<str>, hl: str, gl: str) -> str {
+    let vd_field = if visitor_data is .Some(vd) {
+        ",\"visitorData\":\"${json_escape(vd)}\""
+    } else {
+        ""
+    }
+    "{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"$WEB_REMIX_VERSION\",\"hl\":\"${json_escape(hl)}\",\"gl\":\"${json_escape(gl)}\"$vd_field}"
+}
+
+/// Builds the `context.client` object for a VISIONOS player call.
+/// Mirrors the Rust `PlayerClient` for `Client::VisionOs`.
+pub fn visionos_context(visitor_data: str) -> str {
+    "{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"${json_escape(visitor_data)}\"}"
+}
+
+/// Builds the `context.client` object for an ANDROID_VR player call.
+/// Mirrors the Rust `PlayerClient` for `Client::AndroidVr`.
+pub fn android_vr_context(visitor_data: str) -> str {
+    "{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"${json_escape(visitor_data)}\"}"
+}
+
+/// Builds the `context.client` object for a WEB (web recovery) search call.
+/// Mirrors `web_recovery.rs` `WebClient`.
+pub fn web_context(hl: str, gl: str) -> str {
+    "{\"clientName\":\"WEB\",\"clientVersion\":\"$WEB_VERSION\",\"hl\":\"${json_escape(hl)}\",\"gl\":\"${json_escape(gl)}\"}"
+}
+
+// ---- Visitor data extraction from /sw.js_data ---------------------------------------------
+
+/// Extracts the visitorData token from a `/sw.js_data` response body.
+///
+/// The token lives at JSON path `[0][2][0][0][13]` inside the array payload.
+/// The body may start with the anti-XSSI prefix `)]}'` which is stripped
+/// before parsing. The token must be non-empty, at most
+/// `MAX_VISITOR_DATA_BYTES` bytes, and entirely ASCII-graphic (mirrors the
+/// Rust `extract_visitor_data`).
+pub fn extract_visitor_data_from_sw_js(body: str) -> Option<str> {
+    if body.len() > MAX_SW_JS_DATA_BYTES { return .None }
+    // Strip the anti-XSSI prefix ")]}'" if present, then trim.
+    let cleaned = if body.starts_with(")]}'") {
+        body[4..].trim()
+    } else {
+        body.trim()
+    }
+    if cleaned.is_empty() { return .None }
+    let bytes = std.bytes.of_str(cleaned)
+    let root = std.json.Cursor.new(bytes.view_of())
+    // Path: [0][2][0][0][13]
+    let .Some(l0) = arr_at(root, 0) else { return .None }
+    let .Some(l1) = arr_at(l0, 2) else { return .None }
+    let .Some(l2) = arr_at(l1, 0) else { return .None }
+    let .Some(l3) = arr_at(l2, 0) else { return .None }
+    let .Some(l4) = arr_at(l3, 13) else { return .None }
+    let token = l4.as_str() catch { std.json.Bad { .. } => return .None }
+    if token.is_empty() || token.len() > MAX_VISITOR_DATA_BYTES { return .None }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        // ASCII graphic: 0x21..=0x7E
+        if b < 0x21 || b > 0x7E { return .None }
+    }
+    .Some(token)
+}

@@ -5,7 +5,7 @@
 # Usage: ./build.sh [output.wasm]
 #
 # Requires:
-#   - blood 0.0.21 (pinned via sdk/package.blood toolchain)
+#   - blood 0.0.22 (pinned via workspace.blood toolchain)
 #   - clang with wasm32 target (BLOOD_CC)
 #   - wasm-ld (BLOOD_WASM_LD)
 #

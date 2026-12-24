@@ -29,7 +29,7 @@ Plus additive wire-level improvements noted at the top of [`contract/CONTRACT.md
 | `contract/CONTRACT.md` | Contract v1 baseline (copied from `vehicoule-plugins`) + Blood-rewrite additive notice |
 | `sdk/` | Blood SDK for plugins (Wave 1: `extism.blood`, `contract.blood`) |
 | `plugins/lrclib/` | LRCLIB lyrics plugin (`org.vehicoule.lrclib`) — Blood port |
-| `plugins/ytm/` | YouTube Music plugin (`org.vehicoule.ytm`) — Blood port |
+| `plugins/ytm/` | YouTube Music plugin (`org.vehicoule.ytm`) — Blood port (Wave 2.0: `common.blood` foundation) |
 | `conformance/fixtures/` | Recorded scrubbed fixtures (copied intact) + `errors/` error-path specs |
 | `catalog/` | Signing-format notes only — **no key material in this repo** |
 
@@ -39,4 +39,4 @@ Private signing keys live strictly outside any repository. Nothing under `vehico
 
 ## Status
 
-Wave 0A (scaffold): contract baseline, fixture copy, error-path specs, placeholders. Wave 1B: SDK (`sdk/extism.blood`, `sdk/contract.blood`) + smoke plugin proven against the real wasmi runner. **Wave 1E: `plugins/lrclib/` — `org.vehicoule.lrclib` v0.3.0 rewritten in Blood on top of `sdk/`, with the G1/C2 album-retry pair and R1 multi-artist validation pinned by unit tests and the module proven against the real wasmi conformance runner (8 checks).** The root `workspace.blood` (toolchain 0.0.21) groups `sdk` + `plugins/lrclib`; Wave 2 (`plugins/ytm/`) adds its member the same way.
+Wave 0A (scaffold): contract baseline, fixture copy, error-path specs, placeholders. Wave 1B: SDK (`sdk/extism.blood`, `sdk/contract.blood`) + smoke plugin proven against the real wasmi runner. **Wave 1E: `plugins/lrclib/` — `org.vehicoule.lrclib` v0.3.0 rewritten in Blood on top of `sdk/`, with the G1/C2 album-retry pair and R1 multi-artist validation pinned by unit tests and the module proven against the real wasmi conformance runner (8 checks).** **Wave 2.0: workspace bumped to Blood 0.0.22; `plugins/ytm/` added with `common.blood` — the shared foundation (constants, wire types, JSON helpers, HTTP wrappers, error mapping, R2 visitorData discipline) for the 4-way parallel Wave 2 fan-out (`search.blood`, `resolve.blood`, `catalog.blood`, `candidates.blood` + `web_recovery.blood`).** The root `workspace.blood` (toolchain 0.0.22) groups `sdk` + `plugins/lrclib` + `plugins/ytm`.
