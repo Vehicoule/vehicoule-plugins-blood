@@ -410,7 +410,7 @@ test "handle_search sends correct request for track kind" {
     assert json.contains("\"query\":\"Queen Bohemian Rhapsody\"")
     assert json.contains("\"items\":[")
     assert json.contains("\"kind\":\"track\"")
-    assert json.contains("\"id\":\"BSTsnWoslP4\"")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
 }
 
 test "handle_search omits params for unfiltered (all) search" {
@@ -644,7 +644,7 @@ test "handle_search result omits None fields (canonical JSON profile)" {
     assert !json.contains("\"browseId\"")
     assert !json.contains("null")
     assert json.contains("\"kind\":\"track\"")
-    assert json.contains("\"id\":\"vid000000001\"")
+    assert json.contains("\"providerId\":\"vid000000001\"")
     assert json.contains("\"title\":\"Song\"")
     assert json.contains("\"durationMs\":180000")
 }
@@ -657,7 +657,7 @@ test "handle_search result includes album fields for album kind" {
     assert result is .Ok(_)
     let .Ok(json) = result else { return }
     assert json.contains("\"kind\":\"album\"")
-    assert json.contains("\"id\":\"MPREb_xyz\"")
+    assert json.contains("\"providerId\":\"MPREb_xyz\"")
     assert json.contains("\"browseId\":\"MPREb_xyz\"")
     assert json.contains("\"year\":\"1999\"")
     assert json.contains("\"subtitle\":")
@@ -807,4 +807,219 @@ test "recorded.json multi-artist item: all artists extracted" {
     assert item0.artists[1] == "klyron"
     assert item0.album == .Some("Bohemian Rhapsody x Walk It Talk It")
     assert item0.duration_ms == .Some(114_000)
+}
+
+// ---- Regression: filtered shelves place browseId on the renderer (live-verified 2026-12-24) ----
+//
+// In filtered album/artist/playlist searches (and in unfiltered
+// itemSectionRenderer entries), the title run carries no navigationEndpoint.
+// The browseId and pageType live on the renderer's top-level
+// navigationEndpoint.browseEndpoint instead. These fixtures mirror that shape
+// with sanitized synthetic data.
+
+/// Album item with browseId on the renderer's top-level navigationEndpoint
+/// (filtered shelf shape). Title run has no navigationEndpoint.
+priv fn fixture_album_item_toplevel_browse(title: str, browse_id: str, artist: str, year: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Album\"},{\"text\":\" • \"},{\"text\":\"${artist}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"${year}\"}]}}}],\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/synthetic=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+/// Artist item with browseId on the renderer's top-level navigationEndpoint
+/// (filtered shelf shape). Title run has no navigationEndpoint.
+priv fn fixture_artist_item_toplevel_browse(name: str, browse_id: str, audience: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${name}\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist\"},{\"text\":\" • \"},{\"text\":\"${audience}\"}]}}}],\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/synthetic=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+/// Playlist item with browseId on the renderer's top-level navigationEndpoint
+/// (filtered shelf shape). Title run has no navigationEndpoint.
+priv fn fixture_playlist_item_toplevel_browse(title: str, browse_id: str, author: str, views: str) -> str {
+    "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${title}\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"${author}\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCsynthetic00001\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"${views}\"}]}}}],\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"${browse_id}\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}}}},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/synthetic=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}"
+}
+
+test "regression: filtered album with top-level browseId parses" {
+    let item = fixture_album_item_toplevel_browse("Synthetic Album", "MPREb_synth0001", "Synthetic Artist", "2024")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("album"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "album"
+    assert item0.id == "MPREb_synth0001"
+    assert item0.browse_id == .Some("MPREb_synth0001")
+    assert item0.title == "Synthetic Album"
+    assert item0.artists.len() == 1
+    assert item0.artists[0] == "Synthetic Artist"
+    assert item0.year == .Some("2024")
+    assert item0.subtitle is .Some(_)
+}
+
+test "regression: filtered artist with top-level browseId parses" {
+    let item = fixture_artist_item_toplevel_browse("Synthetic Artist", "UCsynthetic0001", "1M monthly audience")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("artist"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "artist"
+    assert item0.id == "UCsynthetic0001"
+    assert item0.browse_id == .Some("UCsynthetic0001")
+    assert item0.title == "Synthetic Artist"
+    assert item0.subtitle is .Some(_)
+}
+
+test "regression: filtered playlist with top-level browseId parses" {
+    let item = fixture_playlist_item_toplevel_browse("Synthetic Playlist", "VLPLsynth0001", "Synthetic Author", "1K views")
+    let body = fixture_search_body(item)
+    let result = parse_search_response_items(body, .Some("playlist"), 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    let item0 = items[0]
+    assert item0.kind == "playlist"
+    assert item0.id == "VLPLsynth0001"
+    assert item0.browse_id == .Some("VLPLsynth0001")
+    assert item0.title == "Synthetic Playlist"
+    assert item0.subtitle is .Some(_)
+}
+
+test "regression: unfiltered detects album from top-level pageType" {
+    let album = fixture_album_item_toplevel_browse("Synthetic Album", "MPREb_synth0001", "Synthetic Artist", "2024")
+    let body = fixture_unfiltered_body("", album, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    assert items[0].kind == "album"
+    assert items[0].id == "MPREb_synth0001"
+    assert items[0].browse_id == .Some("MPREb_synth0001")
+}
+
+test "regression: unfiltered detects artist from top-level pageType" {
+    let artist = fixture_artist_item_toplevel_browse("Synthetic Artist", "UCsynthetic0001", "1M monthly audience")
+    let body = fixture_unfiltered_body("", artist, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    assert items[0].kind == "artist"
+    assert items[0].id == "UCsynthetic0001"
+}
+
+test "regression: unfiltered detects playlist from top-level pageType" {
+    let playlist = fixture_playlist_item_toplevel_browse("Synthetic Playlist", "VLPLsynth0001", "Synthetic Author", "1K views")
+    let body = fixture_unfiltered_body("", playlist, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 1
+    assert items[0].kind == "playlist"
+    assert items[0].id == "VLPLsynth0001"
+}
+
+test "regression: unfiltered mixed top-level and title-run browseIds" {
+    // Card shelf item: browseId on title run (existing shape).
+    let card_track = fixture_track_item("Card Song", "cardsong0001", "Artist A", "Album A", "3:00")
+    // ItemSection entry: browseId on renderer top-level (fixed shape).
+    let section_album = fixture_album_item_toplevel_browse("Section Album", "MPREb_synth0002", "Artist B", "2023")
+    let body = fixture_unfiltered_body(card_track, section_album, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 2
+    let kinds = Vec.new<str>()
+    for it in items {
+        kinds.push(it.kind.clone())
+    }
+    assert kinds.contains("track")
+    assert kinds.contains("album")
+}
+
+test "regression: unfiltered skips non-music pageType from top-level" {
+    // A user-channel item: top-level pageType is not a music kind.
+    let item = "{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Synthetic Channel\"}]}}}],\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCsynthetic0002\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_USER_CHANNEL\"}}}}}}"
+    let body = fixture_unfiltered_body("", item, "")
+    let result = parse_search_response_items(body, .None, 10)
+    assert result is .Ok(_)
+    let .Ok(items) = result else { return }
+    assert items.len() == 0
+}
+
+// ---- Regression: plural kind wire forms (wire 1.2 canonicalization) ----
+
+test "plural kind: search_params_for_kind accepts plural forms" {
+    assert search_params_for_kind("tracks") == .Some(SONG_SEARCH_PARAMS)
+    assert search_params_for_kind("videos") == .Some(VIDEO_SEARCH_PARAMS)
+    assert search_params_for_kind("albums") == .Some(ALBUM_SEARCH_PARAMS)
+    assert search_params_for_kind("artists") == .Some(ARTIST_SEARCH_PARAMS)
+    assert search_params_for_kind("playlists") == .Some(PLAYLIST_SEARCH_PARAMS)
+}
+
+test "plural kind: search_normalize_kind maps plural to singular" {
+    assert search_normalize_kind("tracks") == .Some("track")
+    assert search_normalize_kind("videos") == .Some("video")
+    assert search_normalize_kind("albums") == .Some("album")
+    assert search_normalize_kind("artists") == .Some("artist")
+    assert search_normalize_kind("playlists") == .Some("playlist")
+    assert search_normalize_kind("track") == .Some("track")
+    assert search_normalize_kind("all") is .None
+    assert search_normalize_kind("unknown") is .None
+}
+
+test "plural kind: handle_search accepts albums and sends album params" {
+    let item = fixture_album_item_toplevel_browse("Synthetic Album", "MPREb_synth0001", "Synthetic Artist", "2024")
+    let body = fixture_search_body(item)
+    let captured_body = std.text.with_capacity(1024)
+    let input = "{\"query\":\"test\",\"kind\":\"albums\"}"
+    let result = handle_search(input, .None, .None, { req =>
+        let body_str = std.text.from_utf8_slice(req.body.view_of()) catch { std.Malformed { .. } => "<invalid-utf8>" }
+        captured_body.push(body_str)
+        mock_res(200, "{}", body)
+    })
+    assert result is .Ok(_)
+    assert captured_body.contains("\"params\":\"EgWKAQIYAWoKEAMQBBAJEAoQBRAV\"")
+    let .Ok(json) = result else { return }
+    assert json.contains("\"kind\":\"album\"")
+    assert json.contains("\"providerId\":\"MPREb_synth0001\"")
+}
+
+test "plural kind: handle_search accepts artists and returns singular wire kind" {
+    let item = fixture_artist_item_toplevel_browse("Synthetic Artist", "UCsynthetic0001", "1M monthly audience")
+    let body = fixture_search_body(item)
+    let input = "{\"query\":\"test\",\"kind\":\"artists\"}"
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"kind\":\"artist\"")
+    assert json.contains("\"providerId\":\"UCsynthetic0001\"")
+    assert json.contains("\"browseId\":\"UCsynthetic0001\"")
+}
+
+test "plural kind: handle_search accepts playlists" {
+    let item = fixture_playlist_item_toplevel_browse("Synthetic Playlist", "VLPLsynth0001", "Synthetic Author", "1K views")
+    let body = fixture_search_body(item)
+    let input = "{\"query\":\"test\",\"kind\":\"playlists\"}"
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"kind\":\"playlist\"")
+    assert json.contains("\"providerId\":\"VLPLsynth0001\"")
+}
+
+test "plural kind: handle_search accepts tracks" {
+    let item = fixture_track_item("Synthetic Song", "synthsong001", "Artist", "Album", "3:00")
+    let body = fixture_search_body(item)
+    let input = "{\"query\":\"test\",\"kind\":\"tracks\"}"
+    let result = handle_search(input, .None, .None, { _req => mock_res(200, "{}", body) })
+    assert result is .Ok(_)
+    let .Ok(json) = result else { return }
+    assert json.contains("\"kind\":\"track\"")
+    assert json.contains("\"providerId\":\"synthsong001\"")
+}
+
+test "plural kind: handle_search rejects unknown plural kind" {
+    let result = handle_search("{\"query\":\"x\",\"kind\":\"books\"}", .None, .None, { req => no_net_fetch(req) })
+    assert result is .Err(_)
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
 }

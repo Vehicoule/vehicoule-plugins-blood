@@ -1,0 +1,188 @@
+namespace vehicoule.plugins.ytm
+
+// Wire-level tests for the `providerId` JSON field name on SearchItem.id and
+// CatalogItemRef.id (common.blood). Run with: blood test plugins/ytm/
+//
+// The pinned contract (vehicoule-plugins/contract/schemas/search.schema.json
+// `#/$defs/searchItem` and catalog.schema.json `#/$defs/catalogItemRef`)
+// requires `providerId` as the wire key for the item identifier. The internal
+// Blood field stays `.id`; `@std.Json(rename: "providerId")` maps it on the
+// wire. These tests pin the actual encoded output and the decode round-trip.
+//
+// Coverage:
+// - SearchItem encode emits "providerId", never a bare "id" key
+// - CatalogItemRef encode emits "providerId", never a bare "id" key
+// - SearchItem decode accepts "providerId" and populates .id
+// - CatalogItemRef decode accepts "providerId" and populates .id
+// - CatalogShelf encode carries providerId through nested CatalogItemRef
+// - Decode rejects a payload that only has the old "id" key (required field
+//   missing, unknown key skipped)
+
+// ---- SearchItem wire name ---------------------------------------------------------
+
+test "SearchItem encodes id as providerId" {
+    let item = SearchItem {
+        kind: "track",
+        id: "BSTsnWoslP4",
+        title: "Bohemian Rhapsody",
+        subtitle: .None,
+        artists: Vec.new<str>(),
+        album: .None,
+        duration_ms: .None,
+        year: .None,
+        item_count: .None,
+        artwork_url: .None,
+        browse_id: .None,
+    }
+    let json = std.json.encode(item)
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+    assert !json.contains("\"id\":")
+}
+
+test "SearchItem encodes providerId alongside other camelCase fields" {
+    let item = SearchItem {
+        kind: "album",
+        id: "MPREb_xyz",
+        title: "The Album",
+        subtitle: .Some("The Artist"),
+        artists: Vec.new<str>(),
+        album: .None,
+        duration_ms: .None,
+        year: .Some("1999"),
+        item_count: .Some(12),
+        artwork_url: .Some("https://lh3.googleusercontent.com/a=w1200-h1200"),
+        browse_id: .Some("MPREb_xyz"),
+    }
+    let json = std.json.encode(item)
+    assert json.contains("\"providerId\":\"MPREb_xyz\"")
+    assert json.contains("\"kind\":\"album\"")
+    assert json.contains("\"itemCount\":12")
+    assert json.contains("\"browseId\":\"MPREb_xyz\"")
+    assert json.contains("\"artworkUrl\":")
+    assert !json.contains("\"id\":")
+}
+
+test "SearchItem decodes providerId into .id" {
+    let text = "{\"kind\":\"track\",\"providerId\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\"}"
+    let item: SearchItem = std.json.decode(text) catch { std.json.Bad { .. } => return }
+    assert item.id == "BSTsnWoslP4"
+    assert item.kind == "track"
+    assert item.title == "Bohemian Rhapsody"
+}
+
+test "SearchItem decode rejects bare id key (providerId required)" {
+    let text = "{\"kind\":\"track\",\"id\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\"}"
+    let result = try std.json.decode<SearchItem>(text)
+    assert result is .Err(_)
+}
+
+// ---- CatalogItemRef wire name -------------------------------------------------------
+
+test "CatalogItemRef encodes id as providerId" {
+    let item = CatalogItemRef {
+        kind: "album",
+        id: "MPREb_ram123456",
+        title: "Random Access Memories",
+        subtitle: .None,
+        artwork_url: .None,
+        browse_id: .None,
+        params: .None,
+    }
+    let json = std.json.encode(item)
+    assert json.contains("\"providerId\":\"MPREb_ram123456\"")
+    assert !json.contains("\"id\":")
+}
+
+test "CatalogItemRef encodes providerId alongside other camelCase fields" {
+    let item = CatalogItemRef {
+        kind: "playlist",
+        id: "PL1234567890",
+        title: "Late Night Synth",
+        subtitle: .Some("YouTube Music"),
+        artwork_url: .Some("https://lh3.googleusercontent.com/a=w1200-h1200"),
+        browse_id: .Some("VLPL1234567890"),
+        params: .Some("agIQBA"),
+    }
+    let json = std.json.encode(item)
+    assert json.contains("\"providerId\":\"PL1234567890\"")
+    assert json.contains("\"kind\":\"playlist\"")
+    assert json.contains("\"artworkUrl\":")
+    assert json.contains("\"browseId\":\"VLPL1234567890\"")
+    assert json.contains("\"params\":\"agIQBA\"")
+    assert !json.contains("\"id\":")
+}
+
+test "CatalogItemRef decodes providerId into .id" {
+    let text = "{\"kind\":\"album\",\"providerId\":\"MPREb_ram123456\",\"title\":\"Random Access Memories\"}"
+    let item: CatalogItemRef = std.json.decode(text) catch { std.json.Bad { .. } => return }
+    assert item.id == "MPREb_ram123456"
+    assert item.kind == "album"
+    assert item.title == "Random Access Memories"
+}
+
+test "CatalogItemRef decode rejects bare id key (providerId required)" {
+    let text = "{\"kind\":\"album\",\"id\":\"MPREb_ram123456\",\"title\":\"Random Access Memories\"}"
+    let result = try std.json.decode<CatalogItemRef>(text)
+    assert result is .Err(_)
+}
+
+// ---- Nested: CatalogShelf carries providerId through items ---------------------------
+
+test "CatalogShelf encode emits providerId inside items" {
+    let items = Vec.new<CatalogItemRef>()
+    items.push(CatalogItemRef {
+        kind: "album",
+        id: "MPREb_ram123456",
+        title: "Random Access Memories",
+        subtitle: .None,
+        artwork_url: .None,
+        browse_id: .None,
+        params: .None,
+    })
+    let buttons = Vec.new<CatalogNavButton>()
+    let shelf = CatalogShelf {
+        title: "Featured picks",
+        shelf_id: .Some("FEmusic_explore"),
+        items: items,
+        buttons: buttons,
+    }
+    let json = std.json.encode(shelf)
+    assert json.contains("\"providerId\":\"MPREb_ram123456\"")
+    assert !json.contains("\"id\":\"MPREb_ram123456\"")
+}
+
+// ---- Round-trip ----------------------------------------------------------------------
+
+test "SearchItem encode-decode round-trip preserves .id" {
+    let item = SearchItem {
+        kind: "track",
+        id: "BSTsnWoslP4",
+        title: "Bohemian Rhapsody",
+        subtitle: .None,
+        artists: Vec.new<str>(),
+        album: .None,
+        duration_ms: .None,
+        year: .None,
+        item_count: .None,
+        artwork_url: .None,
+        browse_id: .None,
+    }
+    let json = std.json.encode(item)
+    let decoded: SearchItem = std.json.decode(json) catch { std.json.Bad { .. } => return }
+    assert decoded.id == "BSTsnWoslP4"
+}
+
+test "CatalogItemRef encode-decode round-trip preserves .id" {
+    let item = CatalogItemRef {
+        kind: "album",
+        id: "MPREb_ram123456",
+        title: "Random Access Memories",
+        subtitle: .None,
+        artwork_url: .None,
+        browse_id: .None,
+        params: .None,
+    }
+    let json = std.json.encode(item)
+    let decoded: CatalogItemRef = std.json.decode(json) catch { std.json.Bad { .. } => return }
+    assert decoded.id == "MPREb_ram123456"
+}

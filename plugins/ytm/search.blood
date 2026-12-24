@@ -51,19 +51,34 @@ pub struct LyricsSearchOutput {
 
 /// Returns the Innertube `params` token for a search kind, or `.None` for
 /// `all` / omitted kind (unfiltered search omits `params` entirely).
+/// Accepts both singular (`track`) and plural (`tracks`) wire forms per the
+/// wire 1.2 kind canonicalization rule (EXPLORE-1.2.md §6.2).
 pub fn search_params_for_kind(kind: str) -> Option<str> {
-    if kind == "track" { return .Some(SONG_SEARCH_PARAMS) }
-    if kind == "video" { return .Some(VIDEO_SEARCH_PARAMS) }
-    if kind == "album" { return .Some(ALBUM_SEARCH_PARAMS) }
-    if kind == "artist" { return .Some(ARTIST_SEARCH_PARAMS) }
-    if kind == "playlist" { return .Some(PLAYLIST_SEARCH_PARAMS) }
+    if kind == "track" || kind == "tracks" { return .Some(SONG_SEARCH_PARAMS) }
+    if kind == "video" || kind == "videos" { return .Some(VIDEO_SEARCH_PARAMS) }
+    if kind == "album" || kind == "albums" { return .Some(ALBUM_SEARCH_PARAMS) }
+    if kind == "artist" || kind == "artists" { return .Some(ARTIST_SEARCH_PARAMS) }
+    if kind == "playlist" || kind == "playlists" { return .Some(PLAYLIST_SEARCH_PARAMS) }
     .None
 }
 
 /// Whether a kind string is accepted by the search input schema.
+/// Accepts both singular and plural forms per wire 1.2 canonicalization.
 priv fn search_is_valid_kind(kind: str) -> bool {
-    kind == "track" || kind == "video" || kind == "album"
-        || kind == "artist" || kind == "playlist" || kind == "all"
+    kind == "track" || kind == "tracks" || kind == "video" || kind == "videos"
+        || kind == "album" || kind == "albums" || kind == "artist" || kind == "artists"
+        || kind == "playlist" || kind == "playlists" || kind == "all"
+}
+
+/// Normalizes a wire kind string to its singular canonical form.
+/// Returns `.None` for `all` and unknown kinds.
+priv fn search_normalize_kind(kind: str) -> Option<str> {
+    if kind == "track" || kind == "tracks" { return .Some("track") }
+    if kind == "video" || kind == "videos" { return .Some("video") }
+    if kind == "album" || kind == "albums" { return .Some("album") }
+    if kind == "artist" || kind == "artists" { return .Some("artist") }
+    if kind == "playlist" || kind == "playlists" { return .Some("playlist") }
+    .None
 }
 
 // ---- Input parsing -------------------------------------------------------------------
@@ -106,7 +121,9 @@ priv fn search_parse_input(input_json: str) -> Result<SearchInputParsed, vehicou
         }
     }
 
-    // kind (optional; "all" and omission both mean unfiltered)
+    // kind (optional; "all" and omission both mean unfiltered).
+    // Plural wire forms ("tracks", "albums", ...) are normalized to the
+    // singular canonical form per wire 1.2 canonicalization (EXPLORE-1.2.md §6.2).
     let kind_opt = vehicoule.sdk.contract.non_null_str(c, "kind") catch {
         std.json.Bad { .. } => return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid search input JSON"))
     }
@@ -116,7 +133,10 @@ priv fn search_parse_input(input_json: str) -> Result<SearchInputParsed, vehicou
             return .Err(vehicoule.sdk.contract.PluginError.unsupported("Unsupported search kind: $k"))
         }
         if k != "all" {
-            kind = .Some(k)
+            let .Some(normalized) = search_normalize_kind(k) else {
+                return .Err(vehicoule.sdk.contract.PluginError.unsupported("Unsupported search kind: $k"))
+            }
+            kind = .Some(normalized)
         }
     }
 
@@ -339,6 +359,11 @@ priv fn search_raw_to_candidate(move raw: SearchRawItem) -> TrackCandidate {
 
 /// Detects the kind of a `musicResponsiveListItemRenderer` when the search
 /// was unfiltered. Returns `.None` when no kind can be determined.
+///
+/// The browseEndpoint pageType sits on the title run in card shelves but on
+/// the renderer's top-level navigationEndpoint in itemSectionRenderer entries
+/// (live-verified 2026-12-24), so try the title run first and fall back to
+/// the renderer itself.
 priv fn search_detect_kind(renderer: std.json.Cursor, title_run: std.json.Cursor) -> Option<str> {
     // Song / video: playlistItemData.videoId is present.
     let pird = obj_field(renderer, "playlistItemData")
@@ -349,13 +374,19 @@ priv fn search_detect_kind(renderer: std.json.Cursor, title_run: std.json.Cursor
             return .Some("track")
         }
     }
-    // Album / artist / playlist: title run's browseEndpoint pageType.
-    let page_type = search_run_page_type(title_run)
-    if page_type is .Some(pt) {
-        if pt == "MUSIC_PAGE_TYPE_ALBUM" { return .Some("album") }
-        if pt == "MUSIC_PAGE_TYPE_ARTIST" { return .Some("artist") }
-        if pt == "MUSIC_PAGE_TYPE_PLAYLIST" { return .Some("playlist") }
+    // Album / artist / playlist: browseEndpoint pageType, title run first
+    // then the renderer's top-level navigationEndpoint.
+    let title_pt = search_run_page_type(title_run)
+    let pt: str = ""
+    if title_pt is .Some(tp) {
+        pt = tp
+    } else {
+        let .Some(rp) = search_run_page_type(renderer) else { return .None }
+        pt = rp
     }
+    if pt == "MUSIC_PAGE_TYPE_ALBUM" { return .Some("album") }
+    if pt == "MUSIC_PAGE_TYPE_ARTIST" { return .Some("artist") }
+    if pt == "MUSIC_PAGE_TYPE_PLAYLIST" { return .Some("playlist") }
     .None
 }
 
@@ -496,7 +527,11 @@ priv fn search_parse_item_renderer(renderer: std.json.Cursor, kind_hint: Option<
     }
 
     // Determine ID based on kind. Track/video use playlistItemData.videoId;
-    // album/artist/playlist use the title run's browseEndpoint.browseId.
+    // album/artist/playlist use the browseEndpoint.browseId. The browseId sits
+    // on the title run in unfiltered card shelves, but on the renderer's
+    // top-level navigationEndpoint in filtered shelves and unfiltered
+    // itemSectionRenderer entries (live-verified 2026-12-24), so try the title
+    // run first and fall back to the renderer itself.
     let browse_id: Option<str> = .None
     let id: str = ""
     if kind == "track" || kind == "video" {
@@ -505,7 +540,14 @@ priv fn search_parse_item_renderer(renderer: std.json.Cursor, kind_hint: Option<
         if vid.is_empty() || vid.len() > MAX_ID_BYTES { return .None }
         id = vid
     } else {
-        let .Some(bid) = search_run_browse_id(title_run) else { return .None }
+        let title_bid = search_run_browse_id(title_run)
+        let bid: str = ""
+        if title_bid is .Some(tb) {
+            bid = tb
+        } else {
+            let .Some(rb) = search_run_browse_id(renderer) else { return .None }
+            bid = rb
+        }
         if bid.is_empty() || bid.len() > MAX_ID_BYTES { return .None }
         id = bid.clone()
         browse_id = .Some(bid)

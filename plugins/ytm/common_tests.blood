@@ -340,7 +340,7 @@ test "SearchItem omits None optional fields" {
     assert !json.contains("browseId")
     assert !json.contains("null")
     assert json.contains("\"kind\":\"track\"")
-    assert json.contains("\"id\":\"BSTsnWoslP4\"")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
 }
 
 test "CatalogItemRef omits None optional fields" {

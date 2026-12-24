@@ -158,11 +158,14 @@ pub struct TrackCandidate {
 }
 
 /// A multi-kind search result item (`track` / `album` / `artist` / `playlist`).
-/// Mirrors the Rust `SearchItem` (CONTRACT.md §5).
+/// Mirrors the Rust `SearchItem` (CONTRACT.md §5). The internal field stays
+/// `.id`; the JSON wire name is `providerId` per the pinned contract
+/// (search.schema.json `#/$defs/searchItem` requires `providerId`).
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct SearchItem {
     pub kind: str
+    @std.Json(rename: "providerId")
     pub id: str
     pub title: str
     @std.Json(omit_empty: true)
@@ -183,10 +186,14 @@ pub struct SearchItem {
 }
 
 /// A reference to a catalog item within a shelf (CONTRACT.md §5 catalog 1.1+).
+/// The internal field stays `.id`; the JSON wire name is `providerId` per the
+/// pinned contract (catalog.schema.json `#/$defs/catalogItemRef` requires
+/// `providerId`).
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct CatalogItemRef {
     pub kind: str
+    @std.Json(rename: "providerId")
     pub id: str
     pub title: str
     @std.Json(omit_empty: true)
