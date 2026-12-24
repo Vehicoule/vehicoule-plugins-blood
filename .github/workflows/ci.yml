@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # extism:host/env imports shared by both plugins (from each plugin's MANIFEST_JSON).
+  REQUIRED_HOST_IMPORTS: "extism:host/env/alloc,extism:host/env/free,extism:host/env/length,extism:host/env/length_unsafe,extism:host/env/load_u8,extism:host/env/load_u64,extism:host/env/store_u8,extism:host/env/store_u64,extism:host/env/input_length,extism:host/env/input_load_u8,extism:host/env/input_load_u64,extism:host/env/output_set,extism:host/env/error_set,extism:host/env/http_request,extism:host/env/http_status_code,extism:host/env/http_headers"
+
+jobs:
+  plugins:
+    name: Blood Plugins (check, lint, test, build, conformance, catalog)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang and lld (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Verify node, python3, and cargo availability
+        run: |
+          node --version
+          python3 --version
+          cargo --version
+          rustc --version
+
+      - name: Install Blood 0.0.22
+        run: sh .github/scripts/install-blood.sh
+
+      - name: Verify Blood installation
+        run: blood --version
+
+      - name: blood check (workspace)
+        run: blood check
+
+      - name: blood lint (workspace)
+        run: blood lint
+
+      - name: blood test (workspace)
+        run: blood test
+
+      - name: blood test catalog/blood_signer
+        working-directory: catalog/blood_signer
+        run: blood test
+
+      - name: Build lrclib Wasm plugin
+        working-directory: plugins/lrclib
+        env:
+          BLOOD_CC: /usr/bin/clang
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: ./build.sh "${RUNNER_TEMP}/lrclib.wasm"
+
+      - name: Build ytm Wasm plugin
+        working-directory: plugins/ytm
+        env:
+          BLOOD_CC: /usr/bin/clang
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: ./build.sh "${RUNNER_TEMP}/ytm.wasm"
+
+      - name: Build error-path conformance runner
+        working-directory: conformance/runner
+        run: cargo build --release
+
+      - name: Run error-path conformance — lrclib (C2)
+        working-directory: conformance/runner
+        run: |
+          ./target/release/vehicoule-error-conformance \
+            --wasm "${RUNNER_TEMP}/lrclib.wasm" \
+            --fixtures ../fixtures/errors \
+            --plugin-id org.vehicoule.lrclib
+
+      - name: Run error-path conformance — ytm (C1)
+        working-directory: conformance/runner
+        run: |
+          ./target/release/vehicoule-error-conformance \
+            --wasm "${RUNNER_TEMP}/ytm.wasm" \
+            --fixtures ../fixtures/errors \
+            --plugin-id org.vehicoule.ytm
+
+      - name: Stage lrclib into catalog staging directory
+        working-directory: catalog
+        run: |
+          node stage.mjs stage \
+            --wasm "${RUNNER_TEMP}/lrclib.wasm" \
+            --out "${RUNNER_TEMP}/catalog-stage" \
+            --id org.vehicoule.lrclib \
+            --name "LRCLIB Lyrics" \
+            --version 0.3.1 \
+            --contract-version 1.0 \
+            --min-host-version 0.1.0 \
+            --universes music \
+            --capabilities lyrics \
+            --allowlist lrclib.net \
+            --required-host-imports "${REQUIRED_HOST_IMPORTS}"
+
+      - name: Stage ytm into catalog staging directory
+        working-directory: catalog
+        run: |
+          node stage.mjs stage \
+            --wasm "${RUNNER_TEMP}/ytm.wasm" \
+            --out "${RUNNER_TEMP}/catalog-stage" \
+            --id org.vehicoule.ytm \
+            --name "YouTube Music" \
+            --version 0.5.0 \
+            --contract-version 1.2 \
+            --min-host-version 0.1.0 \
+            --universes music \
+            --capabilities "candidates,resolve-stream,lyrics-search,search,catalog,catalog-explore" \
+            --allowlist "*.youtube.com,*.googlevideo.com,lh3.googleusercontent.com,yt3.googleusercontent.com,yt3.ggpht.com,*.ytimg.com" \
+            --required-host-imports "${REQUIRED_HOST_IMPORTS}"
+
+      - name: Verify catalog staging directory
+        working-directory: catalog
+        run: node stage.mjs verify --stage "${RUNNER_TEMP}/catalog-stage"
+
+  quality:
+    name: Quality (shellcheck, YAML validation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Shellcheck install-blood.sh
+        run: shellcheck .github/scripts/install-blood.sh
+
+      - name: Validate workflow YAML syntax
+        run: |
+          ruby -ryaml -e 'YAML.load_file(".github/workflows/ci.yml"); puts "ci.yml valid"'
+
+  ci:
+    name: CI
+    needs: [plugins, quality]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all jobs succeeded
+        env:
+          RESULT_PLUGINS: ${{ needs.plugins.result }}
+          RESULT_QUALITY: ${{ needs.quality.result }}
+        run: |
+          echo "plugins: ${RESULT_PLUGINS}"
+          echo "quality: ${RESULT_QUALITY}"
+          failed=0
+          for result in "${RESULT_PLUGINS}" "${RESULT_QUALITY}"; do
+            case "$result" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more required jobs did not succeed."
+            exit 1
+          fi
+          echo "All required jobs succeeded."
