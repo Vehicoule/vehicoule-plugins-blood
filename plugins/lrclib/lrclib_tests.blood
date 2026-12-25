@@ -1,0 +1,625 @@
+namespace vehicoule.plugins.lrclib
+
+// Unit tests for the LRCLIB Blood plugin. Run with: blood test plugins/lrclib/
+//
+// Same namespace as lrclib.blood so the priv helpers stay testable without
+// widening the package API (mirrors the Rust inline #[cfg(test)] module).
+//
+// Coverage:
+// - normalize/credits decomposition incl. the Rust reference's separator cases
+// - R1 multi-artist validation (pass & reject) and artists[0]-only querying
+// - G1/C2 album-retry pair (lrclib-album-retry-success / -exhausted): exact
+//   request URLs, exactly two requests, no third
+// - map_lrclib_error table (404, 429 + Retry-After, 400, 401, 403, 503,
+//   malformed 200) and parse_error_name vetting
+// - recorded.json URL exactness for all six recorded exchanges
+// - bounded decoding caps and album normalization
+// - lyrics output shape and optional-field omission
+// - invoke dispatch: manifest, bad versions, unknown method, bad params
+
+// ---- Helpers ---------------------------------------------------------------------
+
+priv fn test_record(move title: str, move artist: str, duration: Option<f64>, move plain: Option<str>, instrumental: bool) -> LrclibRecord {
+    let plain_b: Option<BoundedStr> = .None
+    if plain is .Some(p) { plain_b = .Some(.Value(p)) }
+    LrclibRecord {
+        id: 1,
+        track_name: .Value(title),
+        artist_name: .Value(artist),
+        album_name: .None,
+        duration: duration,
+        instrumental: instrumental,
+        has_word_sync: .None,
+        plain_lyrics: plain_b,
+        synced_lyrics: .None,
+    }
+}
+
+priv fn one_artist(move a: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(move a)
+    v
+}
+
+priv fn two_artists(move a: str, move b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(move a)
+    v.push(move b)
+    v
+}
+
+/// The error's providerCode, or "OK" when the result succeeded.
+priv fn code_of(move r: Result<LyricsOutput, vehicoule.sdk.contract.PluginError>) -> str {
+    match r {
+        .Ok(_) => "OK"
+        .Err(e) => {
+            match e.provider_code {
+                .Some(c) => c
+                .None => "NO_PROVIDER_CODE"
+            }
+        }
+    }
+}
+
+priv fn vec_str_eq(v: Vec<str>, expected: [str]) -> bool {
+    if v.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if v[i] != expected[i] { return false }
+    }
+    true
+}
+
+/// A fetch that fails any call: proves a code path never touches the network.
+priv fn no_net_fetch(url: str) -> FetchOutcome {
+    .Err(vehicoule.sdk.contract.PluginError.transient("unexpected network call to $url"))
+}
+
+priv fn invoke_json(input: str) -> str {
+    invoke_bytes_with(std.bytes.of_str(input).view_of(), { url => no_net_fetch(url) })
+}
+
+// ---- normalize and credits ----------------------------------------------------------
+
+test "normalize collapses whitespace and lowercases" {
+    assert vehicoule.sdk.text.normalize("  Papa\t Où   T'es  ") == "papa où t'es"
+    assert vehicoule.sdk.text.normalize("Bohemian Rhapsody") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.normalize("STROMAE") == "stromae"
+    assert vehicoule.sdk.text.normalize("") == ""
+    assert vehicoule.sdk.text.normalize("   ") == ""
+    // Latin-1 / Extended-A folding parity with Rust char::to_lowercase.
+    assert vehicoule.sdk.text.normalize("BJÖRK") == "björk"
+    assert vehicoule.sdk.text.normalize("ŠKODA") == "škoda"
+    assert vehicoule.sdk.text.normalize("ŁÓDŹ") == "łódź"
+    assert vehicoule.sdk.text.normalize("Ÿ") == "ÿ"
+}
+
+test "credits splits all separators without false splits" {
+    assert vec_str_eq(
+        vehicoule.sdk.text.credits("A, B; C/D & E and F feat. G feat H ft. I featuring J with K x L vs. M"),
+        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
+    )
+    assert vec_str_eq(vehicoule.sdk.text.credits("feat. Guest & Main"), ["guest", "main"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("The Stromae Band"), ["the stromae band"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("Stromae"), ["stromae"])
+    // "x" inside a word is not a separator; "vs" without the dot is not either.
+    assert vec_str_eq(vehicoule.sdk.text.credits("xylophone vs magnet"), ["xylophone vs magnet"])
+    assert vec_str_eq(vehicoule.sdk.text.credits("A vs. B"), ["a", "b"])
+}
+
+// ---- R1 multi-artist validation ---------------------------------------------------------
+
+test "R1 single artist matches whole credit or one component" {
+    let r = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae & Friend", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert r == "OK"
+    let r2 = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae feat. Someone", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert r2 == "OK"
+    let r3 = code_of(record_to_output(
+        move test_record("Papaoutai", "The Stromae Band", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert r3 == "ARTIST_MISMATCH"
+    let r4 = code_of(record_to_output(
+        move test_record("Papaoutai", "StromaeX", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert r4 == "ARTIST_MISMATCH"
+}
+
+test "R1 all requested artists are validated against the credits decomposition" {
+    // Response credit "Stromae feat. Guest" decomposes to [stromae, guest].
+    // Both requested artists present -> OK, in either order.
+    let ok1 = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae feat. Guest", .Some(180.0), .Some("x"), false),
+        "Papaoutai", two_artists("Stromae", "Guest").view_of(), .Some(180_000),
+    ))
+    assert ok1 == "OK"
+    let ok2 = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae feat. Guest", .Some(180.0), .Some("x"), false),
+        "Papaoutai", two_artists("Guest", "Stromae").view_of(), .Some(180_000),
+    ))
+    assert ok2 == "OK"
+    // A requested artist missing from the decomposition -> no_match.
+    let bad1 = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae feat. Guest", .Some(180.0), .Some("x"), false),
+        "Papaoutai", two_artists("Stromae", "Stranger").view_of(), .Some(180_000),
+    ))
+    assert bad1 == "ARTIST_MISMATCH"
+    // Response credit without the second artist -> no_match (the R1 risk).
+    let bad2 = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae", .Some(180.0), .Some("x"), false),
+        "Papaoutai", two_artists("Stromae", "Guest").view_of(), .Some(180_000),
+    ))
+    assert bad2 == "ARTIST_MISMATCH"
+}
+
+test "R1 query carries artists[0] only but validation covers all artists" {
+    let calls = Vec.new<str>()
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"Hans Zimmer\",\"Someone Else\"],\"durationMs\":180000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        let body = "{\"id\":1,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"duration\":180.0,\"instrumental\":false,\"plainLyrics\":\"la\"}"
+        match decode_record(std.bytes.of_str(body).view_of()) {
+            .Ok(rec) => .Found(rec)
+            .Err(e) => .Err(e)
+        }
+    })
+    // The query used artists[0] only.
+    assert calls.len() == 1
+    assert calls[0] == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=180"
+    // But the second requested artist is not in the response credit -> no_match.
+    assert response.contains("\"ok\":false")
+    assert response.contains("\"code\":\"no_match\"")
+    assert response.contains("\"providerCode\":\"ARTIST_MISMATCH\"")
+}
+
+// ---- G1/C2 album-retry pair --------------------------------------------------------------
+
+test "C2 album-retry success: 404 with album, then 200 without album returns lyrics" {
+    let calls = Vec.new<str>()
+    let url_with_album = "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception&duration=180"
+    let url_without_album = "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=180"
+    let not_found_body = "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    let ok_body = "{\"id\":19080,\"name\":\"Time\",\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"Inception\",\"duration\":180.0,\"instrumental\":false,\"hasWordSync\":false,\"plainLyrics\":\"Time, time, time\\nSlipping through my hands\" }"
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"Hans Zimmer\"],\"album\":\"Inception\",\"durationMs\":180000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        if url == url_with_album {
+            .NotFound(map_lrclib_error(404, "{\"content-type\":\"application/json\"}", std.bytes.of_str(not_found_body).view_of()))
+        } else if url == url_without_album {
+            match decode_record(std.bytes.of_str(ok_body).view_of()) {
+                .Ok(rec) => .Found(rec)
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Err(vehicoule.sdk.contract.PluginError.transient("unexpected URL: $url"))
+        }
+    })
+    // Exactly two requests, in order, second omitting album_name.
+    assert calls.len() == 2
+    assert calls[0] == url_with_album
+    assert calls[1] == url_without_album
+    // The retry's 200 returns the lyrics (lrclib-album-retry-success resultSubset).
+    assert response.contains("\"ok\":true")
+    assert response.contains("\"providerId\":\"19080\"")
+    assert response.contains("\"trackName\":\"Time\"")
+    assert response.contains("\"artistName\":\"Hans Zimmer\"")
+    assert response.contains("\"albumName\":\"Inception\"")
+    assert response.contains("\"durationMs\":180000")
+    assert response.contains("\"instrumental\":false")
+    assert response.contains("\"plainLyrics\":\"Time, time, time\\nSlipping through my hands\"")
+}
+
+test "C2 album-retry exhausted: both 404 -> no_match / TrackNotFound after exactly 2 requests" {
+    let calls = Vec.new<str>()
+    let url_with_album = "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception&duration=180"
+    let url_without_album = "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=180"
+    let not_found_body = "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"Hans Zimmer\"],\"album\":\"Inception\",\"durationMs\":180000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        if url == url_with_album || url == url_without_album {
+            .NotFound(map_lrclib_error(404, "{\"content-type\":\"application/json\"}", std.bytes.of_str(not_found_body).view_of()))
+        } else {
+            .Err(vehicoule.sdk.contract.PluginError.transient("unexpected URL: $url"))
+        }
+    })
+    // Exactly two requests, never a third.
+    assert calls.len() == 2
+    assert calls[0] == url_with_album
+    assert calls[1] == url_without_album
+    assert response.contains("\"ok\":false")
+    assert response.contains("\"code\":\"no_match\"")
+    assert response.contains("\"providerCode\":\"TrackNotFound\"")
+    assert !response.contains("retryAfterMs")
+}
+
+test "G1 no album supplied: single 404 does not retry" {
+    let calls = Vec.new<str>()
+    let not_found_body = "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}"
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"Hans Zimmer\"],\"durationMs\":100000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        .NotFound(map_lrclib_error(404, "{}", std.bytes.of_str(not_found_body).view_of()))
+    })
+    assert calls.len() == 1
+    assert calls[0] == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=100"
+    assert response.contains("\"code\":\"no_match\"")
+    assert response.contains("\"providerCode\":\"TrackNotFound\"")
+}
+
+test "G1 non-404 error with album does not retry" {
+    let calls = Vec.new<str>()
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"Hans Zimmer\"],\"album\":\"Inception\",\"durationMs\":180000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        .Err(map_lrclib_error(503, "{}", std.bytes.of_str("{\"name\":\"ServerOverloaded\"}").view_of()))
+    })
+    assert calls.len() == 1
+    assert response.contains("\"code\":\"transient\"")
+    assert response.contains("\"providerCode\":\"ServerOverloaded\"")
+}
+
+// ---- URL encoding and recorded.json exactness ----------------------------------------------
+
+test "percent_encode matches the Rust reference" {
+    assert percent_encode("A & B/C~1._-") == "A+%26+B%2FC~1._-"
+    assert percent_encode("racine carrée") == "racine+carr%C3%A9e"
+    assert percent_encode("Inception (Music from the Motion Picture)") == "Inception+%28Music+from+the+Motion+Picture%29"
+    assert percent_encode("") == ""
+    assert percent_encode("abcXYZ019-_.~") == "abcXYZ019-_.~"
+}
+
+test "build_get_url trims and drops blank albums" {
+    assert build_get_url("Time", "Hans Zimmer", .Some("  Inception  "), .Some(180)) == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception&duration=180"
+    assert build_get_url("Time", "Hans Zimmer", .Some("   "), .None) == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer"
+    assert build_get_url("Time", "Hans Zimmer", .None, .None) == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer"
+}
+
+test "recorded.json exchange URLs are reproduced exactly" {
+    // Exchange 1: Bohemian Rhapsody with album, duration 354000 ms -> 354 s.
+    assert build_get_url("Bohemian Rhapsody", "Queen", .Some("A Night At The Opera"), .Some(354)) == "https://lrclib.net/api/get?track_name=Bohemian+Rhapsody&artist_name=Queen&album_name=A+Night+At+The+Opera&duration=354"
+    // Exchange 2: Papaoutai with a non-ASCII album.
+    assert build_get_url("Papaoutai", "Stromae", .Some("racine carrée"), .Some(232)) == "https://lrclib.net/api/get?track_name=Papaoutai&artist_name=Stromae&album_name=racine+carr%C3%A9e&duration=232"
+    // Exchange 3: Time with parenthesized album.
+    assert build_get_url("Time", "Hans Zimmer", .Some("Inception (Music from the Motion Picture)"), .Some(275)) == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&album_name=Inception+%28Music+from+the+Motion+Picture%29&duration=275"
+    // Exchange 4: the 404 with a nonexistent album.
+    assert build_get_url("Bohemian Rhapsody", "Queen", .Some("Nonexistent Deluxe Edition 99"), .Some(354)) == "https://lrclib.net/api/get?track_name=Bohemian+Rhapsody&artist_name=Queen&album_name=Nonexistent+Deluxe+Edition+99&duration=354"
+    // Exchange 5: the album-retry fallback without album_name.
+    assert build_get_url("Bohemian Rhapsody", "Queen", .None, .Some(354)) == "https://lrclib.net/api/get?track_name=Bohemian+Rhapsody&artist_name=Queen&duration=354"
+    // Exchange 6: the synthesized-miss shape (duration 100000 ms -> 100 s).
+    assert build_get_url("Time", "Hans Zimmer", .None, .Some(100)) == "https://lrclib.net/api/get?track_name=Time&artist_name=Hans+Zimmer&duration=100"
+}
+
+test "request meta carries method, User-Agent and Accept" {
+    assert request_meta_json("https://lrclib.net/api/get?track_name=Time") == "{\"url\":\"https://lrclib.net/api/get?track_name=Time\",\"method\":\"GET\",\"headers\":{\"User-Agent\":\"Vehicoule-LRCLIB/0.3.1 (Vehicoule)\",\"Accept\":\"application/json\"}}"
+}
+
+test "duration seconds rounding matches the Rust reference" {
+    // (ms + 500) / 1000, only within 1..=3600 s; pinned through request URLs.
+    let cases: [(u64, str); 6] = [
+        (354_000, "duration=354"),
+        (180_000, "duration=180"),
+        (232_000, "duration=232"),
+        (275_000, "duration=275"),
+        (100_000, "duration=100"),
+        (120_000, "duration=120"),
+    ]
+    for (ms, suffix) in cases {
+        let calls = Vec.new<str>()
+        let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"T\",\"artists\":[\"A\"],\"durationMs\":$ms}}"
+        let _ = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+            calls.push(url.clone())
+            .Err(vehicoule.sdk.contract.PluginError.transient("stop"))
+        })
+        assert calls.len() == 1
+        assert calls[0].contains(suffix)
+    }
+    // Out-of-range durations are not sent as a query param.
+    let calls = Vec.new<str>()
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"T\",\"artists\":[\"A\"],\"durationMs\":500}}"
+    let _ = invoke_bytes_with(std.bytes.of_str(input).view_of(), { url =>
+        calls.push(url.clone())
+        .Err(vehicoule.sdk.contract.PluginError.transient("stop"))
+    })
+    assert calls.len() == 1
+    assert !calls[0].contains("duration=")
+}
+
+// ---- map_lrclib_error table ------------------------------------------------------------------
+
+test "parse_error_name vets the upstream name" {
+    assert parse_error_name(std.bytes.of_str("{\"name\":\"TrackNotFound\"}").view_of()) is .Some(n) && n == "TrackNotFound"
+    assert parse_error_name(std.bytes.of_str("{\"name\":\"bad-name!\"}").view_of()) is .None
+    assert parse_error_name(std.bytes.of_str("{\"name\":\"\"}").view_of()) is .None
+    assert parse_error_name(std.bytes.of_str("{}").view_of()) is .None
+    assert parse_error_name(std.bytes.of_str("not json").view_of()) is .None
+    assert parse_error_name(std.bytes.of_str("{\"name\":42}").view_of()) is .None
+    let too_big = std.text.repeat(" ", 4_097)
+    assert parse_error_name(std.bytes.of_str(too_big).view_of()) is .None
+    let long_name = std.text.repeat("a", 65)
+    let body = "{\"name\":\"$long_name\"}"
+    assert parse_error_name(std.bytes.of_str(body).view_of()) is .None
+}
+
+test "map_lrclib_error 404 -> no_match with vetted providerCode" {
+    let e = map_lrclib_error(404, "{\"retry-after\":\"12\"}", std.bytes.of_str("{\"name\":\"TrackNotFound\"}").view_of())
+    assert e.code == .NoMatch
+    assert e.provider_code is .Some(c) && c == "TrackNotFound"
+    // 404 never carries retryAfterMs even when Retry-After is present.
+    assert e.retry_after_ms is .None
+    assert e.retryable is .Some(r) && r == false
+}
+
+test "map_lrclib_error 429 -> rate_limited with retryAfterMs" {
+    let e = map_lrclib_error(429, "{\"retry-after\":\"12\"}", std.bytes.of_str("Too Many Requests").view_of())
+    assert e.code == .RateLimited
+    assert e.retry_after_ms is .Some(ms) && ms == 12_000
+    assert e.provider_code is .Some(c) && c == "HTTP_429"
+    assert e.retryable is .Some(r) && r == true
+    // Case-insensitive header name and IMF-fixdate against the Date header.
+    let e2 = map_lrclib_error(429, "{\"Retry-After\":\"Wed, 21 Oct 2015 07:28:30 GMT\",\"Date\":\"Wed, 21 Oct 2015 07:28:00 GMT\"}", std.bytes.of_str("{}").view_of())
+    assert e2.retry_after_ms is .Some(ms2) && ms2 == 30_000
+    // Capped at one hour.
+    let e3 = map_lrclib_error(429, "{\"retry-after\":\"999999\"}", std.bytes.of_str("{}").view_of())
+    assert e3.retry_after_ms is .Some(ms3) && ms3 == 3_600_000
+}
+
+test "map_lrclib_error 400/401/403 and 5xx table" {
+    let e400 = map_lrclib_error(400, "{}", std.bytes.of_str("{}").view_of())
+    assert e400.code == .UnsupportedFormat
+    assert e400.provider_code is .Some(c) && c == "HTTP_400"
+    let e401 = map_lrclib_error(401, "{}", std.bytes.of_str("{}").view_of())
+    assert e401.code == .Unavailable
+    let e403 = map_lrclib_error(403, "{}", std.bytes.of_str("{}").view_of())
+    assert e403.code == .Unavailable
+    let e503 = map_lrclib_error(503, "{\"retry-after\":\"12\"}", std.bytes.of_str("{\"name\":\"ServerOverloaded\"}").view_of())
+    assert e503.code == .Transient
+    assert e503.retry_after_ms is .Some(ms) && ms == 12_000
+    assert e503.provider_code is .Some(c2) && c2 == "ServerOverloaded"
+    // 5xx without Retry-After -> transient without retryAfterMs.
+    let e500 = map_lrclib_error(500, "{}", std.bytes.of_str("{}").view_of())
+    assert e500.code == .Transient
+    assert e500.retry_after_ms is .None
+    // Any other status -> transient without retryAfterMs.
+    let e418 = map_lrclib_error(418, "{\"retry-after\":\"12\"}", std.bytes.of_str("{}").view_of())
+    assert e418.code == .Transient
+    assert e418.retry_after_ms is .None
+}
+
+test "malformed 200 body -> transient / LRCLIB_DECODE, never empty ok" {
+    let r = decode_record(std.bytes.of_str("not json at all").view_of())
+    let .Err(e) = r else { return assert(false) }
+    assert e.code == .Transient
+    assert e.provider_code is .Some(c) && c == "LRCLIB_DECODE"
+    // Valid JSON but wrong shape (missing required fields).
+    let r2 = decode_record(std.bytes.of_str("{\"id\":1}").view_of())
+    let .Err(e2) = r2 else { return assert(false) }
+    assert e2.provider_code is .Some(c2) && c2 == "LRCLIB_DECODE"
+    // Non-object body.
+    let r3 = decode_record(std.bytes.of_str("[1,2,3]").view_of())
+    let .Err(e3) = r3 else { return assert(false) }
+    assert e3.provider_code is .Some(c3) && c3 == "LRCLIB_DECODE"
+}
+
+// ---- Bounded decoding caps -------------------------------------------------------------------------
+
+test "size caps and album normalization are enforced" {
+    // Oversized body -> LRCLIB_TOO_LARGE.
+    let too_big = std.text.repeat(" ", 1_048_577)
+    let r = decode_record(std.bytes.of_str(too_big).view_of())
+    let .Err(e) = r else { return assert(false) }
+    assert e.provider_code is .Some(c) && c == "LRCLIB_TOO_LARGE"
+
+    // Oversized required trackName decodes as TooLarge, then fails as LRCLIB_DECODE.
+    let big_field = std.text.repeat("x", 513)
+    let over_track = "{\"id\":1,\"trackName\":\"$big_field\",\"artistName\":\"A\",\"plainLyrics\":\"hi\"}"
+    let rec_over = decode_record(std.bytes.of_str(over_track).view_of())
+    let .Ok(rec_over_ok) = rec_over else { return assert(false) }
+    assert code_of(record_to_output(move rec_over_ok, "t", one_artist("A").view_of(), .None)) == "LRCLIB_DECODE"
+
+    // Oversized optional albumName -> LRCLIB_DECODE at output time.
+    let over_album = "{\"id\":1,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"$big_field\",\"plainLyrics\":\"hi\"}"
+    let rec_album = decode_record(std.bytes.of_str(over_album).view_of())
+    let .Ok(rec_album_ok) = rec_album else { return assert(false) }
+    assert code_of(record_to_output(move rec_album_ok, "Time", one_artist("Hans Zimmer").view_of(), .None)) == "LRCLIB_DECODE"
+
+    // Blank album -> omitted; padded album -> trimmed.
+    let blank_album = "{\"id\":1,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"   \",\"plainLyrics\":\"hi\"}"
+    let rec_blank = decode_record(std.bytes.of_str(blank_album).view_of())
+    let .Ok(rec_blank_ok) = rec_blank else { return assert(false) }
+    let out_blank = record_to_output(move rec_blank_ok, "Time", one_artist("Hans Zimmer").view_of(), .None)
+    let .Ok(o1) = out_blank else { return assert(false) }
+    assert o1.album_name is .None
+
+    let trimmed_album = "{\"id\":1,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"  Inception  \",\"plainLyrics\":\"hi\"}"
+    let rec_trim = decode_record(std.bytes.of_str(trimmed_album).view_of())
+    let .Ok(rec_trim_ok) = rec_trim else { return assert(false) }
+    let out_trim = record_to_output(move rec_trim_ok, "Time", one_artist("Hans Zimmer").view_of(), .None)
+    let .Ok(o2) = out_trim else { return assert(false) }
+    assert o2.album_name is .Some(a) && a == "Inception"
+
+    // Oversized lyrics -> unavailable / LYRICS_TOO_LARGE.
+    let big_lyrics = std.text.repeat("a", 262_145)
+    let over_lyrics = "{\"id\":1,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"plainLyrics\":\"$big_lyrics\"}"
+    let rec_lyrics = decode_record(std.bytes.of_str(over_lyrics).view_of())
+    let .Ok(rec_lyrics_ok) = rec_lyrics else { return assert(false) }
+    let out_lyrics = record_to_output(move rec_lyrics_ok, "Time", one_artist("Hans Zimmer").view_of(), .None)
+    let .Err(e5) = out_lyrics else { return assert(false) }
+    assert e5.code == .Unavailable
+    assert e5.provider_code is .Some(c5) && c5 == "LYRICS_TOO_LARGE"
+}
+
+// ---- Duration tolerance ------------------------------------------------------------------------
+
+test "duration tolerance applies to the requested duration" {
+    let ok182 = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .Some(182.0), .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(180_000),
+    ))
+    assert ok182 == "OK"
+    let ok178 = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .Some(178.0), .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(180_000),
+    ))
+    assert ok178 == "OK"
+    let bad = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .Some(182.5), .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(180_000),
+    ))
+    assert bad == "DURATION_MISMATCH"
+    let unknown = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .None, .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(180_000),
+    ))
+    assert unknown == "DURATION_UNKNOWN"
+    // A requested duration outside LRCLIB's query range still guards the match.
+    let out_of_range = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .Some(180.0), .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(4_000_000),
+    ))
+    assert out_of_range == "DURATION_MISMATCH"
+    // Explicit no-duration fallback: metadata only.
+    let fallback = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .None, .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .None,
+    ))
+    assert fallback == "OK"
+    // Non-finite and negative durations are unusable.
+    let neg = code_of(record_to_output(
+        move test_record("Time", "Hans Zimmer", .Some(-5.0), .Some("x"), false),
+        "Time", one_artist("Hans Zimmer").view_of(), .Some(180_000),
+    ))
+    assert neg == "DURATION_UNKNOWN"
+}
+
+// ---- Metadata and content guards ----------------------------------------------------------------
+
+test "metadata and content are checked" {
+    let r = code_of(record_to_output(
+        move test_record("papaoutai", "STROMAE", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert r == "OK"
+    let title_mismatch = code_of(record_to_output(
+        move test_record("Papaoutai (Live)", "Stromae", .Some(180.0), .Some("x"), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert title_mismatch == "TITLE_MISMATCH"
+    let empty_lyrics = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae", .Some(180.0), .Some("  "), false),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert empty_lyrics == "EMPTY_LYRICS"
+    let instrumental_ok = code_of(record_to_output(
+        move test_record("Papaoutai", "Stromae", .Some(180.0), .None, true),
+        "Papaoutai", one_artist("Stromae").view_of(), .Some(180_000),
+    ))
+    assert instrumental_ok == "OK"
+}
+
+// ---- Lyrics output shape ---------------------------------------------------------------------------
+
+test "lyrics output shape: optional fields omitted, never null" {
+    // Instrumental record with null lyrics: no plainLyrics/syncedLyrics keys.
+    let inst_body = "{\"id\":1042070,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"albumName\":\"Inception (Music from the Motion Picture)\",\"duration\":276.0,\"instrumental\":true,\"plainLyrics\":null,\"syncedLyrics\":null}"
+    let rec = decode_record(std.bytes.of_str(inst_body).view_of())
+    let .Ok(r1) = rec else { return assert(false) }
+    let out = record_to_output(move r1, "Time", one_artist("Hans Zimmer").view_of(), .Some(275_000))
+    let .Ok(o) = out else { return assert(false) }
+    let json = std.json.encode(o)
+    assert json.contains("\"instrumental\":true")
+    assert json.contains("\"durationMs\":276000")
+    assert json.contains("\"albumName\":\"Inception (Music from the Motion Picture)\"")
+    assert !json.contains("plainLyrics")
+    assert !json.contains("syncedLyrics")
+    assert !json.contains("hasWordSync")
+    assert !json.contains("null")
+
+    // Synced (LRC) lyrics present, plain absent, hasWordSync carried through.
+    let lrc_body = "{\"id\":19080,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"duration\":355.0,\"instrumental\":false,\"hasWordSync\":false,\"syncedLyrics\":\"[00:00.05] Is this the real life?\"}"
+    let rec2 = decode_record(std.bytes.of_str(lrc_body).view_of())
+    let .Ok(r2) = rec2 else { return assert(false) }
+    let out2 = record_to_output(move r2, "Bohemian Rhapsody", one_artist("Queen").view_of(), .Some(354_000))
+    let .Ok(o2) = out2 else { return assert(false) }
+    let json2 = std.json.encode(o2)
+    assert json2.contains("\"syncedLyrics\":\"[00:00.05] Is this the real life?\"")
+    assert json2.contains("\"hasWordSync\":false")
+    assert !json2.contains("plainLyrics")
+    assert !json2.contains("albumName")
+
+    // Plain lyrics only, no duration in the record and none requested.
+    let plain_body = "{\"id\":7,\"trackName\":\"Time\",\"artistName\":\"Hans Zimmer\",\"plainLyrics\":\"la\"}"
+    let rec3 = decode_record(std.bytes.of_str(plain_body).view_of())
+    let .Ok(r3) = rec3 else { return assert(false) }
+    let out3 = record_to_output(move r3, "Time", one_artist("Hans Zimmer").view_of(), .None)
+    let .Ok(o3) = out3 else { return assert(false) }
+    let json3 = std.json.encode(o3)
+    assert json3.contains("\"plainLyrics\":\"la\"")
+    assert !json3.contains("durationMs")
+    assert !json3.contains("syncedLyrics")
+}
+
+// ---- Invoke dispatch --------------------------------------------------------------------------------
+
+test "invoke dispatches manifest and rejects bad inputs before networking" {
+    let m = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":{}}")
+    assert m.contains("\"ok\":true")
+    assert m.contains("\"id\":\"org.vehicoule.lrclib\"")
+    assert m.contains("\"version\":\"0.3.1\"")
+    assert m.contains("\"contractVersion\":\"1.0\"")
+    assert m.contains("\"httpAllowlist\":[\"lrclib.net\"]")
+    assert !m.contains("unexpected network call")
+
+    let bad_method = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"search\",\"params\":{\"query\":\"hi\"}}")
+    assert bad_method.contains("\"ok\":false")
+    assert bad_method.contains("\"code\":\"unsupported_format\"")
+
+    let empty_artist = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[\"   \"]}}")
+    assert empty_artist.contains("\"code\":\"unsupported_format\"")
+
+    let empty_title = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"  \",\"artists\":[\"Queen\"]}}")
+    assert empty_title.contains("\"code\":\"unsupported_format\"")
+
+    let no_artists = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Time\",\"artists\":[]}}")
+    assert no_artists.contains("\"code\":\"unsupported_format\"")
+
+    let bad_params = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":42,\"artists\":[\"Queen\"]}}")
+    assert bad_params.contains("\"code\":\"unsupported_format\"")
+
+    let missing_title = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"artists\":[\"Queen\"]}}")
+    assert missing_title.contains("\"code\":\"unsupported_format\"")
+}
+
+test "invoke rejects unsupported versions with a 1.0 error envelope" {
+    for bad in ["2.0", "1.00", "1", "1.1", "0.9", "01.0"] {
+        let input = "{\"contractVersion\":\"$bad\",\"method\":\"manifest\",\"params\":{}}"
+        let response = invoke_json(input)
+        assert response.contains("\"contractVersion\":\"1.0\"")
+        assert response.contains("\"ok\":false")
+        assert response.contains("\"code\":\"unsupported_format\"")
+    }
+    let unknown = invoke_json("{\"contractVersion\":\"1.0\",\"method\":\"noSuchMethod\",\"params\":{}}")
+    assert unknown.contains("\"ok\":false")
+    assert unknown.contains("\"code\":\"unsupported_format\"")
+    let malformed_json = invoke_json("not json at all")
+    assert malformed_json.contains("\"contractVersion\":\"1.0\"")
+    assert malformed_json.contains("\"code\":\"unsupported_format\"")
+}
+
+test "invoke lyrics missing track maps synthesized 404 to no_match" {
+    // Mirrors the runner's miss check: no exchange matches, the host answers
+    // 404 with an empty body, and the plugin must surface no_match / HTTP_404.
+    let input = "{\"contractVersion\":\"1.0\",\"method\":\"lyrics\",\"params\":{\"title\":\"Nonexistent Track 99999\",\"artists\":[\"Nobody\"],\"durationMs\":120000}}"
+    let response = invoke_bytes_with(std.bytes.of_str(input).view_of(), { _url =>
+        .NotFound(map_lrclib_error(404, "{}", []))
+    })
+    assert response.contains("\"ok\":false")
+    assert response.contains("\"code\":\"no_match\"")
+    assert response.contains("\"providerCode\":\"HTTP_404\"")
+}

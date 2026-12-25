@@ -1,0 +1,528 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/common.blood. Run with: blood test plugins/ytm/
+//
+// Same namespace as common.blood so the priv helpers stay testable without
+// widening the package API (mirrors the Rust inline #[cfg(test)] module).
+//
+// Coverage:
+// - parse_duration_ms ("3:45", "1:02:03", edge cases)
+// - runs_text (joins .runs[].text)
+// - best_thumbnail (widest https thumbnail pickup)
+// - extract_visitor_data_from_sw_js ([0][2][0][0][13] path, )]}' prefix,
+//   ascii-graphic validation, size cap)
+// - map_ytm_http_error (429 + Retry-After, 503, 403, 404, 400, 401, 410,
+//   transport/status 0, HTTP_STATUS_TOO_LARGE sentinel → UPSTREAM_TOO_LARGE)
+// - should_refresh_visitor (R2: cached + LOGIN_REQUIRED/HTTP_400/HTTP_403
+//   only, at most once)
+// - JSON serialization omitting None fields (canonical JSON profile)
+// - ascii_lower, url_encode, json_escape
+// - payload builders (web_remix_context, visionos_context, android_vr_context)
+
+// ---- parse_duration_ms ---------------------------------------------------------
+
+test "parse_duration_ms mm:ss and hh:mm:ss" {
+    assert parse_duration_ms("3:45") == .Some(225_000)
+    assert parse_duration_ms("1:02:03") == .Some(3_723_000)
+    assert parse_duration_ms("0:42") == .Some(42_000)
+    assert parse_duration_ms("5:55") == .Some(355_000)
+    assert parse_duration_ms("12:34:56") == .Some(45_296_000)
+}
+
+test "parse_duration_ms rejects invalid input" {
+    assert parse_duration_ms("") is .None
+    assert parse_duration_ms("   ") is .None
+    assert parse_duration_ms("3") is .None
+    assert parse_duration_ms("abc") is .None
+    assert parse_duration_ms("1:2:3:4") is .None
+    assert parse_duration_ms("1:xx") is .None
+    assert parse_duration_ms(":30") is .None
+    assert parse_duration_ms("1:") is .None
+}
+
+test "parse_duration_ms trims whitespace" {
+    assert parse_duration_ms("  3:45  ") == .Some(225_000)
+}
+
+// ---- runs_text -------------------------------------------------------------------
+
+test "runs_text joins runs" {
+    let body = "{\"runs\":[{\"text\":\"Queen\"},{\"text\":\" \"},{\"text\":\"Bohemian\"}]}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert runs_text(c) == "Queen Bohemian"
+}
+
+test "runs_text handles missing runs and empty array" {
+    let body = "{\"other\":true}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert runs_text(c) == ""
+
+    let body2 = "{\"runs\":[]}"
+    let bytes2 = std.bytes.of_str(body2)
+    let c2 = std.json.Cursor.new(bytes2.view_of())
+    assert runs_text(c2) == ""
+}
+
+test "runs_text skips runs without text" {
+    let body = "{\"runs\":[{\"text\":\"A\"},{\"navigationEndpoint\":{}},{\"text\":\"B\"}]}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert runs_text(c) == "AB"
+}
+
+// ---- best_thumbnail ----------------------------------------------------------------
+
+test "best_thumbnail picks widest square https thumbnail" {
+    let body = "{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w60-h60-l90-rj\",\"width\":60,\"height\":60},{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226},{\"url\":\"https://i.ytimg.com/vi/abc/hqdefault.jpg\",\"width\":480,\"height\":360}]}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    // Square 226x226 beats non-square 480x360 (square preference first).
+    assert best_thumbnail(c) == .Some("https://lh3.googleusercontent.com/a=w226-h226-l90-rj")
+}
+
+test "best_thumbnail prefers larger area among squares" {
+    let body = "{\"thumbnails\":[{\"url\":\"https://x.com/a.jpg\",\"width\":60,\"height\":60},{\"url\":\"https://x.com/b.jpg\",\"width\":226,\"height\":226},{\"url\":\"https://x.com/c.jpg\",\"width\":120,\"height\":120}]}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert best_thumbnail(c) == .Some("https://x.com/b.jpg")
+}
+
+test "best_thumbnail skips non-https and returns None when empty" {
+    let body = "{\"thumbnails\":[{\"url\":\"http://insecure.com/a.jpg\",\"width\":100,\"height\":100}]}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert best_thumbnail(c) is .None
+
+    let body2 = "{\"thumbnails\":[]}"
+    let bytes2 = std.bytes.of_str(body2)
+    let c2 = std.json.Cursor.new(bytes2.view_of())
+    assert best_thumbnail(c2) is .None
+
+    let body3 = "{}"
+    let bytes3 = std.bytes.of_str(body3)
+    let c3 = std.json.Cursor.new(bytes3.view_of())
+    assert best_thumbnail(c3) is .None
+}
+
+// ---- extract_visitor_data_from_sw_js -------------------------------------------------
+
+priv fn sw_js_data_with_token(token: str) -> str {
+    ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"0.0.0.0\",null,null,null,null,null,null,null,\"Apple\",\"\",\"${token}\"]]]]]"
+}
+
+test "extract_visitor_data_from_sw_js extracts token at [0][2][0][0][13]" {
+    let body = sw_js_data_with_token("CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D")
+    assert extract_visitor_data_from_sw_js(body) == .Some("CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D")
+}
+
+test "extract_visitor_data_from_sw_js handles missing prefix" {
+    let body = "[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"0.0.0.0\",null,null,null,null,null,null,null,\"Apple\",\"\",\"Token123\"]]]]]"
+    assert extract_visitor_data_from_sw_js(body) == .Some("Token123")
+}
+
+test "extract_visitor_data_from_sw_js rejects invalid tokens" {
+    // Empty token.
+    assert extract_visitor_data_from_sw_js(sw_js_data_with_token("")) is .None
+    // Token with a space (not ASCII-graphic).
+    assert extract_visitor_data_from_sw_js(sw_js_data_with_token("bad token")) is .None
+    // Token over the 2048-byte cap.
+    let long_token = std.text.repeat("A", 2049)
+    assert extract_visitor_data_from_sw_js(sw_js_data_with_token(long_token)) is .None
+    // Token at exactly the cap is accepted.
+    let at_cap = std.text.repeat("B", 2048)
+    assert extract_visitor_data_from_sw_js(sw_js_data_with_token(at_cap)) == .Some(at_cap)
+}
+
+test "extract_visitor_data_from_sw_js rejects malformed bodies" {
+    assert extract_visitor_data_from_sw_js("") is .None
+    assert extract_visitor_data_from_sw_js("not json") is .None
+    assert extract_visitor_data_from_sw_js("{}") is .None
+    assert extract_visitor_data_from_sw_js("[]") is .None
+    assert extract_visitor_data_from_sw_js("[[[]]]") is .None
+}
+
+// ---- map_ytm_http_error ---------------------------------------------------------------
+
+test "map_ytm_http_error 429 with Retry-After delta-seconds" {
+    let headers = "{\"content-type\":\"application/json\",\"retry-after\":\"12\"}"
+    let err = map_ytm_http_error(429, headers, "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.RateLimited
+    assert err.provider_code == .Some("HTTP_429")
+    assert err.retry_after_ms == .Some(12_000)
+}
+
+test "map_ytm_http_error 503 transient without Retry-After" {
+    let headers = "{\"content-type\":\"application/json\"}"
+    let err = map_ytm_http_error(503, headers, "{\"error\":{\"code\":503}}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("HTTP_503")
+    assert err.retry_after_ms is .None
+}
+
+test "map_ytm_http_error 403 unavailable" {
+    let err = map_ytm_http_error(403, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+    assert err.provider_code == .Some("HTTP_403")
+}
+
+test "map_ytm_http_error 401 unavailable" {
+    let err = map_ytm_http_error(401, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+    assert err.provider_code == .Some("HTTP_401")
+}
+
+test "map_ytm_http_error 404 no_match" {
+    let err = map_ytm_http_error(404, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.NoMatch
+    assert err.provider_code == .Some("HTTP_404")
+}
+
+test "map_ytm_http_error 400 unsupported_format" {
+    let err = map_ytm_http_error(400, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+    assert err.provider_code == .Some("HTTP_400")
+}
+
+test "map_ytm_http_error 410 unavailable" {
+    let err = map_ytm_http_error(410, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Unavailable
+    assert err.provider_code == .Some("HTTP_410")
+}
+
+test "map_ytm_http_error status 0 transport failure" {
+    // Status 0 = transport failure (host returned no usable response).
+    let err = map_ytm_http_error(0, "{}", "", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("HTTP_TRANSPORT")
+}
+
+test "map_ytm_http_error HTTP_STATUS_TOO_LARGE -> UPSTREAM_TOO_LARGE" {
+    // HTTP_STATUS_TOO_LARGE = response body exceeded the SDK's 4 MiB cap.
+    // Distinct from status 0 (transport failure) — this is the R8 distinction.
+    let err = map_ytm_http_error(HTTP_STATUS_TOO_LARGE, "{}", "", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("UPSTREAM_TOO_LARGE")
+    assert err.retry_after_ms is .None
+}
+
+test "map_ytm_http_error 500 with Retry-After IMF-fixdate" {
+    let headers = "{\"retry-after\":\"Wed, 21 Oct 2015 07:28:30 GMT\",\"date\":\"Wed, 21 Oct 2015 07:28:00 GMT\"}"
+    let err = map_ytm_http_error(500, headers, "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("HTTP_500")
+    assert err.retry_after_ms == .Some(30_000)
+}
+
+test "map_ytm_http_error 502 transient" {
+    let err = map_ytm_http_error(502, "{}", "{}", .None)
+    assert err.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert err.provider_code == .Some("HTTP_502")
+}
+
+// ---- should_refresh_visitor (R2) --------------------------------------------------------
+
+test "should_refresh_visitor R2: cached + LOGIN_REQUIRED refreshes" {
+    let err = vehicoule.sdk.contract.PluginError.unavailable("rejected")
+        .with_provider_code("LOGIN_REQUIRED")
+    assert should_refresh_visitor(true, err)
+}
+
+test "should_refresh_visitor R2: cached + HTTP_400 refreshes" {
+    let err = vehicoule.sdk.contract.PluginError.unsupported("bad request")
+        .with_provider_code("HTTP_400")
+    assert should_refresh_visitor(true, err)
+}
+
+test "should_refresh_visitor R2: cached + HTTP_403 refreshes" {
+    let err = vehicoule.sdk.contract.PluginError.unavailable("forbidden")
+        .with_provider_code("HTTP_403")
+    assert should_refresh_visitor(true, err)
+}
+
+test "should_refresh_visitor R2: not cached never refreshes" {
+    let err = vehicoule.sdk.contract.PluginError.unavailable("rejected")
+        .with_provider_code("LOGIN_REQUIRED")
+    assert !should_refresh_visitor(false, err)
+    let err2 = vehicoule.sdk.contract.PluginError.unsupported("bad")
+        .with_provider_code("HTTP_400")
+    assert !should_refresh_visitor(false, err2)
+    let err3 = vehicoule.sdk.contract.PluginError.unavailable("forbidden")
+        .with_provider_code("HTTP_403")
+    assert !should_refresh_visitor(false, err3)
+}
+
+test "should_refresh_visitor R2: other codes never refresh" {
+    let err404 = vehicoule.sdk.contract.PluginError.no_match("gone")
+        .with_provider_code("HTTP_404")
+    assert !should_refresh_visitor(true, err404)
+    let err429 = vehicoule.sdk.contract.PluginError.rate_limited("slow down", .None)
+        .with_provider_code("HTTP_429")
+    assert !should_refresh_visitor(true, err429)
+    let err500 = vehicoule.sdk.contract.PluginError.transient("oops")
+        .with_provider_code("HTTP_500")
+    assert !should_refresh_visitor(true, err500)
+    let no_code = vehicoule.sdk.contract.PluginError.transient("oops")
+    assert !should_refresh_visitor(true, no_code)
+}
+
+// ---- JSON serialization omitting None fields ------------------------------------------------
+
+test "TrackCandidate omits None optional fields" {
+    let cand = TrackCandidate {
+        provider_id: "BSTsnWoslP4",
+        title: "Bohemian Rhapsody",
+        artists: Vec.new<str>(),
+        album: .None,
+        duration_ms: .None,
+        isrc: .None,
+        explicit: .None,
+        artwork_url: .None,
+        edition_hints: extract_edition_hints("Bohemian Rhapsody", false, false, .None),
+    }
+    let json = std.json.encode(cand)
+    assert !json.contains("album")
+    assert !json.contains("durationMs")
+    assert !json.contains("isrc")
+    assert !json.contains("explicit")
+    assert !json.contains("artworkUrl")
+    assert !json.contains("null")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+    assert json.contains("\"title\":\"Bohemian Rhapsody\"")
+    assert json.contains("\"editionHints\":{}")
+}
+
+test "TrackCandidate includes Some optional fields" {
+    let artists = Vec.new<str>()
+    artists.push("Queen")
+    let cand = TrackCandidate {
+        provider_id: "BSTsnWoslP4",
+        title: "Bohemian Rhapsody",
+        artists: artists,
+        album: .Some("A Night At The Opera"),
+        duration_ms: .Some(355_000),
+        isrc: .Some("GBUM71029604"),
+        explicit: .Some(false),
+        artwork_url: .Some("https://lh3.googleusercontent.com/a=w1200-h1200-l90-rj"),
+        edition_hints: extract_edition_hints("Bohemian Rhapsody", false, false, .None),
+    }
+    let json = std.json.encode(cand)
+    assert json.contains("\"album\":\"A Night At The Opera\"")
+    assert json.contains("\"durationMs\":355000")
+    assert json.contains("\"isrc\":\"GBUM71029604\"")
+    assert json.contains("\"explicit\":false")
+    assert json.contains("\"artworkUrl\":\"https://lh3.googleusercontent.com/a=w1200-h1200-l90-rj\"")
+    assert json.contains("\"artists\":[\"Queen\"]")
+}
+
+test "SearchItem omits None optional fields" {
+    let item = SearchItem {
+        kind: "track",
+        id: "BSTsnWoslP4",
+        title: "Bohemian Rhapsody",
+        subtitle: .None,
+        artists: Vec.new<str>(),
+        album: .None,
+        duration_ms: .None,
+        year: .None,
+        item_count: .None,
+        artwork_url: .None,
+        browse_id: .None,
+    }
+    let json = std.json.encode(item)
+    assert !json.contains("subtitle")
+    assert !json.contains("album")
+    assert !json.contains("durationMs")
+    assert !json.contains("year")
+    assert !json.contains("itemCount")
+    assert !json.contains("artworkUrl")
+    assert !json.contains("browseId")
+    assert !json.contains("null")
+    assert json.contains("\"kind\":\"track\"")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+}
+
+test "CatalogItemRef omits None optional fields" {
+    let item = CatalogItemRef {
+        kind: "album",
+        id: "MPREb_ram123456",
+        title: "Random Access Memories",
+        subtitle: .None,
+        artwork_url: .None,
+        browse_id: .None,
+        params: .None,
+    }
+    let json = std.json.encode(item)
+    assert !json.contains("subtitle")
+    assert !json.contains("artworkUrl")
+    assert !json.contains("browseId")
+    assert !json.contains("params")
+    assert !json.contains("null")
+}
+
+test "CatalogNavButton omits None optional fields" {
+    let btn = CatalogNavButton {
+        label: "Explore",
+        color_argb: .None,
+        browse_id: "FEmusic_explore",
+        params: .None,
+    }
+    let json = std.json.encode(btn)
+    assert !json.contains("colorArgb")
+    assert !json.contains("params")
+    assert !json.contains("null")
+    assert json.contains("\"label\":\"Explore\"")
+    assert json.contains("\"browseId\":\"FEmusic_explore\"")
+}
+
+test "CatalogNavButton includes color_argb when present" {
+    let btn = CatalogNavButton {
+        label: "Moods",
+        color_argb: .Some(4278190286),
+        browse_id: "FEmusic_moods_and_genres",
+        params: .Some("agIQBA"),
+    }
+    let json = std.json.encode(btn)
+    assert json.contains("\"colorArgb\":4278190286")
+    assert json.contains("\"params\":\"agIQBA\"")
+}
+
+test "CatalogShelf serializes items and buttons" {
+    let items = Vec.new<CatalogItemRef>()
+    items.push(CatalogItemRef {
+        kind: "album",
+        id: "MPREb_ram123456",
+        title: "Random Access Memories",
+        subtitle: .None,
+        artwork_url: .None,
+        browse_id: .None,
+        params: .None,
+    })
+    let buttons = Vec.new<CatalogNavButton>()
+    buttons.push(CatalogNavButton {
+        label: "Explore",
+        color_argb: .None,
+        browse_id: "FEmusic_explore",
+        params: .None,
+    })
+    let shelf = CatalogShelf {
+        title: "Featured picks",
+        shelf_id: .Some("FEmusic_explore"),
+        items: items,
+        buttons: buttons,
+    }
+    let json = std.json.encode(shelf)
+    assert json.contains("\"title\":\"Featured picks\"")
+    assert json.contains("\"shelfId\":\"FEmusic_explore\"")
+    assert json.contains("\"items\":[{")
+    assert json.contains("\"buttons\":[{")
+}
+
+// ---- ascii_lower, url_encode, json_escape ------------------------------------------------
+
+test "ascii_lower lowercases ASCII only" {
+    assert vehicoule.sdk.text.ascii_lower("Bohemian RHAPSODY") == "bohemian rhapsody"
+    assert vehicoule.sdk.text.ascii_lower("ABCxyz019") == "abcxyz019"
+    assert vehicoule.sdk.text.ascii_lower("") == ""
+    assert vehicoule.sdk.text.ascii_lower("already-lower") == "already-lower"
+}
+
+test "url_encode matches the Rust reference" {
+    assert url_encode("A & B/C~1._-") == "A+%26+B%2FC~1._-"
+    assert url_encode("racine carrée") == "racine+carr%C3%A9e"
+    assert url_encode("") == ""
+    assert url_encode("abcXYZ019-_.~") == "abcXYZ019-_.~"
+}
+
+test "json_escape handles special characters" {
+    assert json_escape("hello") == "hello"
+    assert json_escape("say \"hi\"") == "say \\\"hi\\\""
+    assert json_escape("back\\slash") == "back\\\\slash"
+    assert json_escape("line\nbreak") == "line\\nbreak"
+    assert json_escape("tab\there") == "tab\\there"
+}
+
+// ---- Payload builders -----------------------------------------------------------------------
+
+test "web_remix_context without visitor_data" {
+    let ctx = web_remix_context(.None, "en", "US")
+    assert ctx == "{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"1.20250219.01.00\",\"hl\":\"en\",\"gl\":\"US\"}"
+}
+
+test "web_remix_context with visitor_data" {
+    let ctx = web_remix_context(.Some("CgtToken123"), "en", "US")
+    assert ctx == "{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"1.20250219.01.00\",\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"CgtToken123\"}"
+}
+
+test "visionos_context matches the Rust reference" {
+    let ctx = visionos_context("CgtToken123")
+    assert ctx == "{\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"CgtToken123\"}"
+}
+
+test "android_vr_context matches the Rust reference" {
+    let ctx = android_vr_context("CgtToken123")
+    assert ctx == "{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"CgtToken123\"}"
+}
+
+test "web_context matches web_recovery.rs" {
+    let ctx = web_context("fr", "FR")
+    assert ctx == "{\"clientName\":\"WEB\",\"clientVersion\":\"2.20261121.01.00\",\"hl\":\"fr\",\"gl\":\"FR\"}"
+}
+
+// ---- Constants verbatim check ------------------------------------------------------------
+
+test "constants match the Rust reference verbatim" {
+    assert WEB_REMIX_VERSION == "1.20250219.01.00"
+    assert WEB_VERSION == "2.20261121.01.00"
+    assert VISIONOS_VERSION == "1.02"
+    assert ANDROID_VR_VERSION == "1.65.10"
+    assert WEB_REMIX_CLIENT_ID == "67"
+    assert WEB_CLIENT_ID == "1"
+    assert VISIONOS_CLIENT_ID == "101"
+    assert ANDROID_VR_CLIENT_ID == "28"
+    assert SONG_SEARCH_PARAMS == "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
+    assert VIDEO_SEARCH_PARAMS == "EgWKAQIQAWoKEAMQBBAJEAoQBRAV"
+    assert HOME_BROWSE_ID == "FEmusic_home"
+    assert EXPLORE_BROWSE_ID == "FEmusic_explore"
+    assert MOODS_GENRES_BROWSE_ID == "FEmusic_moods_and_genres"
+    assert SAFARI_UA == "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    assert ANDROID_VR_UA == "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    assert MUSIC_ORIGIN == "https://music.youtube.com"
+    assert WEB_ORIGIN == "https://www.youtube.com"
+    assert MAX_HTTP_RESPONSE_BYTES == 4194304
+}
+
+// ---- Safe JSON traversal helpers -----------------------------------------------------------
+
+test "obj_field returns None for absent, null, and malformed" {
+    let body = "{\"a\":{\"b\":1},\"c\":null}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert obj_field(c, "a") is .Some(_)
+    assert obj_field(c, "c") is .None
+    assert obj_field(c, "missing") is .None
+}
+
+test "arr_at returns None for out-of-bounds" {
+    let body = "[10,20,30]"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert arr_at(c, 0) is .Some(_)
+    assert arr_at(c, 2) is .Some(_)
+    assert arr_at(c, 3) is .None
+    assert arr_at(c, 100) is .None
+}
+
+test "str_field and u64_field are safe" {
+    let body = "{\"s\":\"hello\",\"n\":42,\"null_field\":null,\"bool_field\":true}"
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert str_field(c, "s") == .Some("hello")
+    assert str_field(c, "n") is .None
+    assert str_field(c, "missing") is .None
+    assert str_field(c, "null_field") is .None
+    assert u64_field(c, "n") == .Some(42)
+    assert u64_field(c, "s") is .None
+    assert u64_field(c, "missing") is .None
+}

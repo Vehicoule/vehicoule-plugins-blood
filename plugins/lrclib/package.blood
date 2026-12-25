@@ -1,0 +1,10 @@
+Package {
+    name: "vehicoule-plugin-lrclib"
+    caps: []
+    deps: [
+        Dep { name: "vehicoule-plugin-sdk", allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["vehicoule_invoke"]
+    } }
+}

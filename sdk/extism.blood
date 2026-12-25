@@ -1,0 +1,251 @@
+namespace vehicoule.sdk.extism
+
+// Low-level bindings to the Extism host ABI defined in sdk/host.c.
+//
+// Host blocks live OUTSIDE linear memory. Never cast a host offset to a
+// pointer; always use the load/store helpers below. Input is read through
+// input_load_u*; output is written into a freshly alloc'd host block and
+// published with output_set.
+//
+// No WASI: this module depends only on the `extern service Host` FFI service
+// and WASI-free stdlib (Vec, str, std.bytes.Bytes, std.json).
+
+/// Maximum host-side allocation accepted from a plugin (8 MiB).
+pub const MAX_HOST_ALLOC: u64 = 8 * 1024 * 1024
+/// Maximum HTTP response body accepted from the host (4 MiB). Matches the
+/// host-side cap; callers may pass a lower value to `http_request_checked`.
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+/// Backwards-compatible alias for `MAX_HTTP_RESPONSE_BYTES`.
+pub const MAX_HTTP_RESPONSE: u64 = MAX_HTTP_RESPONSE_BYTES
+/// Maximum HTTP requests a plugin may issue per `vehicoule_invoke` call.
+pub const MAX_HTTP_CALLS: u64 = 12
+
+// ---- Low-level extern service (binds to sdk/host.c wrapper symbols) ---------
+
+extern service Host {
+    fn alloc(len: u64) -> u64 = "vpl_alloc"
+    fn free(off: u64) = "vpl_free"
+    fn length(off: u64) -> u64 = "vpl_length"
+    fn length_unsafe(off: u64) -> u64 = "vpl_length_unsafe"
+    fn load_u8(off: u64) -> u32 = "vpl_load_u8"
+    fn load_u64(off: u64) -> u64 = "vpl_load_u64"
+    fn store_u8(off: u64, val: u32) = "vpl_store_u8"
+    fn store_u64(off: u64, val: u64) = "vpl_store_u64"
+    fn input_length() -> u64 = "vpl_input_length"
+    fn input_load_u8(off: u64) -> u32 = "vpl_input_load_u8"
+    fn input_load_u64(off: u64) -> u64 = "vpl_input_load_u64"
+    fn output_set(off: u64, len: u64) = "vpl_output_set"
+    fn error_set(off: u64) = "vpl_error_set"
+    fn http_request(req_off: u64, body_off: u64) -> u64 = "vpl_http_request"
+    fn http_status_code() -> i32 = "vpl_http_status_code"
+    fn http_headers() -> u64 = "vpl_http_headers"
+}
+
+// ---- Chunked host-block read/write helpers -----------------------------------
+//
+// The host block is external to linear memory, so we move data 8 bytes at a
+// time via load_u64/store_u64 (little-endian) and finish the tail with
+// load_u8/store_u8.
+
+/// Reads `len` bytes from the host block at `off` into a new `Vec<u8>`.
+pub fn read_block(off: u64, len: u64) -> Vec<u8> needs { Host } {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let chunk = Host.load_u64(off + i)
+        out.push((chunk & 0xFF).to_u8())
+        out.push(((chunk >> 8) & 0xFF).to_u8())
+        out.push(((chunk >> 16) & 0xFF).to_u8())
+        out.push(((chunk >> 24) & 0xFF).to_u8())
+        out.push(((chunk >> 32) & 0xFF).to_u8())
+        out.push(((chunk >> 40) & 0xFF).to_u8())
+        out.push(((chunk >> 48) & 0xFF).to_u8())
+        out.push(((chunk >> 56) & 0xFF).to_u8())
+        i += 8
+    }
+    while i < len {
+        out.push(Host.load_u8(off + i).to_u8())
+        i += 1
+    }
+    move out
+}
+
+/// Writes `data` into the host block at `off`. The block must be at least
+/// `data.len()` bytes (alloc'd by the caller).
+pub fn write_block(off: u64, data: [u8]) needs { Host } {
+    let len = data.len()
+    let i: u64 = 0
+    while i + 8 <= len {
+        let chunk = data[i].to_u64()
+            | (data[i + 1].to_u64() << 8)
+            | (data[i + 2].to_u64() << 16)
+            | (data[i + 3].to_u64() << 24)
+            | (data[i + 4].to_u64() << 32)
+            | (data[i + 5].to_u64() << 40)
+            | (data[i + 6].to_u64() << 48)
+            | (data[i + 7].to_u64() << 56)
+        Host.store_u64(off + i, chunk)
+        i += 8
+    }
+    while i < len {
+        Host.store_u8(off + i, data[i].to_u32())
+        i += 1
+    }
+}
+
+/// Reads `len` bytes from the host input buffer into a new `Vec<u8>`.
+pub fn read_input_chunked(len: u64) -> Vec<u8> needs { Host } {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let chunk = Host.input_load_u64(i)
+        out.push((chunk & 0xFF).to_u8())
+        out.push(((chunk >> 8) & 0xFF).to_u8())
+        out.push(((chunk >> 16) & 0xFF).to_u8())
+        out.push(((chunk >> 24) & 0xFF).to_u8())
+        out.push(((chunk >> 32) & 0xFF).to_u8())
+        out.push(((chunk >> 40) & 0xFF).to_u8())
+        out.push(((chunk >> 48) & 0xFF).to_u8())
+        out.push(((chunk >> 56) & 0xFF).to_u8())
+        i += 8
+    }
+    while i < len {
+        out.push(Host.input_load_u8(i).to_u8())
+        i += 1
+    }
+    move out
+}
+
+// ---- High-level helpers ------------------------------------------------------
+
+/// Reads the full invoke input (UTF-8 JSON `InvokeRequest`) as raw bytes.
+pub fn read_input() -> Vec<u8> needs { Host } {
+    let len = Host.input_length()
+    read_input_chunked(len)
+}
+
+/// Allocs a host block, writes `data` into it, and publishes it as the
+/// invoke output. The host block is intentionally leaked: the host resets
+/// per-call Extism buffers between invocations.
+pub fn set_output(data: [u8]) needs { Host } {
+    let len = data.len()
+    if len > MAX_HOST_ALLOC { return }
+    let off = Host.alloc(len)
+    if off == 0 { return }
+    write_block(off, data)
+    Host.output_set(off, len)
+}
+
+/// Sets the Extism error buffer. Note: the wasmi conformance runner treats
+/// `error_set` as a no-op, so plugins must always report errors via the JSON
+/// envelope (`err_envelope`) instead of relying on this.
+pub fn set_error(msg: str) needs { Host } {
+    let bytes = std.bytes.of_str(msg)
+    let len = bytes.len()
+    if len > MAX_HOST_ALLOC { return }
+    let off = Host.alloc(len)
+    if off == 0 { return }
+    write_block(off, bytes.view_of())
+    Host.error_set(off)
+    Host.free(off)
+}
+
+/// Result of an HTTP exchange through the host.
+pub struct HttpResponse {
+    pub status: i32
+    pub headers_json: str
+    pub body: Vec<u8>
+}
+
+/// Typed outcome of `http_request_checked`. Distinguishes transport-level
+/// failures (no usable response from the host) from responses that exceeded
+/// the caller's size cap, so plugins can map them to distinct provider codes
+/// instead of collapsing both into a generic error.
+///
+/// This is a flat enum (not `Result`) so that `match` moves the `Response`
+/// payload by value, allowing callers to destructure its fields without
+/// cloning.
+pub enum HttpOutcome {
+    /// A successful HTTP exchange with status, headers, and body.
+    Response(HttpResponse)
+    /// The host returned no usable response (offset 0, alloc failure, or
+    /// malformed headers). Maps to `provider_code: "HTTP_TRANSPORT"`.
+    Transport
+    /// The response body exceeded `max_response_bytes`. The payload is the
+    /// actual response size in bytes. Maps to `provider_code:
+    /// "UPSTREAM_TOO_LARGE"` (or a context-specific code like
+    /// `"BROWSE_TOO_LARGE"`).
+    TooLarge(u64)
+}
+
+/// Issues one HTTP request through the host with a typed result.
+///
+/// `meta_json` is a JSON object with at least `url` and optionally `method`,
+/// `headers`. `body` is the raw request body (may be empty).
+/// `max_response_bytes` caps the accepted response body size; the default
+/// host cap is `MAX_HTTP_RESPONSE_BYTES` (4 MiB).
+///
+/// Returns `.Transport` when the host returns no usable response and
+/// `.TooLarge(size)` when the response body exceeds `max_response_bytes`.
+/// Temporary host blocks are freed before returning.
+pub fn http_request_checked(meta_json: str, body: [u8], max_response_bytes: u64) -> HttpOutcome needs { Host } {
+    let meta_bytes = std.bytes.of_str(meta_json)
+    let meta_len = meta_bytes.len()
+    let body_len = body.len()
+    if meta_len > MAX_HOST_ALLOC || body_len > MAX_HOST_ALLOC { return .Transport }
+
+    let meta_off = Host.alloc(meta_len)
+    if meta_off == 0 { return .Transport }
+    defer { Host.free(meta_off) }
+    write_block(meta_off, meta_bytes.view_of())
+
+    let body_off: u64 = if body_len > 0 {
+        let off = Host.alloc(body_len)
+        if off == 0 { return .Transport }
+        write_block(off, body)
+        off
+    } else {
+        0
+    }
+    defer { if body_off != 0 { Host.free(body_off) } }
+
+    let resp_off = Host.http_request(meta_off, body_off)
+    if resp_off == 0 { return .Transport }
+    defer { Host.free(resp_off) }
+
+    let status = Host.http_status_code()
+
+    let headers_off = Host.http_headers()
+    if headers_off == 0 { return .Transport }
+    defer { Host.free(headers_off) }
+    let headers_len = Host.length(headers_off)
+    let headers_bytes = read_block(headers_off, headers_len)
+    let headers_json = std.text.from_utf8(headers_bytes) catch { std.Malformed { .. } => return .Transport }
+
+    let resp_len = Host.length(resp_off)
+    if resp_len > max_response_bytes { return .TooLarge(resp_len) }
+    let resp_body = read_block(resp_off, resp_len)
+
+    .Response(HttpResponse {
+        status: status,
+        headers_json: move headers_json,
+        body: move resp_body,
+    })
+}
+
+/// Issues one HTTP request through the host.
+///
+/// `meta_json` is a JSON object with at least `url` and optionally `method`,
+/// `headers`. `body` is the raw request body (may be empty).
+///
+/// Returns `.None` when the response exceeds `MAX_HTTP_RESPONSE_BYTES` or the
+/// host returned no usable response. Temporary host blocks are freed before
+/// returning. Use `http_request_checked` to distinguish transport failures
+/// from oversized responses.
+pub fn http_request(meta_json: str, body: [u8]) -> Option<HttpResponse> needs { Host } {
+    match http_request_checked(meta_json, body, MAX_HTTP_RESPONSE_BYTES) {
+        .Response(resp) => .Some(resp)
+        .Transport => .None
+        .TooLarge(_) => .None
+    }
+}

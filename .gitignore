@@ -1,0 +1,5 @@
+.blood/
+target/
+*.wasm
+*.wasm.tmp
+.DS_Store

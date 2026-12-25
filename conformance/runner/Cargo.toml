@@ -1,0 +1,18 @@
+[package]
+name = "vehicoule-error-conformance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone wasmi error-path conformance runner for Vehicoule Blood plugins (ordered, consume-at-most-once exchange specs)"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+wasmi = { version = "=2.0.4", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wasmparser = "=0.228.0"
+# Pin the wasmi family to the exact versions the reference runner locks to.
+# Without these pins cargo resolves wasmi 2.0.4's caret deps to newer cached
+# releases (2.0.6) whose generated operator set mismatches wasmi 2.0.4.
+wasmi_collections = "=2.0.4"
+wasmi_core = "=2.0.4"
+wasmi_ir = "=2.0.4"

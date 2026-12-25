@@ -1,0 +1,700 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/candidates.blood. Run with:
+//   blood test plugins/ytm/candidates_tests.blood
+//
+// Coverage:
+// - normalization (cand_normalize_simple, cand_strip_parentheticals, cand_tokens_of)
+// - input parsing & validation
+// - cand_parse_music_item (song & video shelf items)
+// - cand_parse_search_response (malformed, oversized, empty)
+// - plausibility (duration guard, karaoke rejection, title/artist overlap)
+// - dedup by provider_id in cand_merge_candidates
+// - score-based ranking (title, artist, duration)
+// - MAX_CANDIDATE_SEARCH_CALLS budget enforcement (<= 4 HTTP calls)
+// - web recovery invocation when music search misses
+// - no_match when no candidate survives
+// - error propagation on 429 / 503 / malformed
+// - verificationOnly path goes straight to web recovery
+
+// ---- Fixture builders ---------------------------------------------------------------------
+
+/// Builds one musicResponsiveListItemRenderer JSON fragment.
+priv fn cand_test_shelf_item(id: str, title: str, artist: str, album: str, dur: str, mvt: str) -> str {
+    let out = std.text.with_capacity(1024)
+    out.push("{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"")
+    out.push(id)
+    out.push("\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"")
+    out.push(json_escape(title))
+    out.push("\"")
+    if !mvt.is_empty() {
+        out.push(",\"navigationEndpoint\":{\"watchEndpoint\":{\"watchEndpointMusicSupportedConfigs\":{\"watchEndpointMusicConfig\":{\"musicVideoType\":\"")
+        out.push(mvt)
+        out.push("\"}}}}")
+    }
+    out.push("}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"")
+    out.push(json_escape(artist))
+    out.push("\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"")
+    out.push(json_escape(album))
+    out.push("\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"")
+    out.push(dur)
+    out.push("\"}]}}}]}}")
+    out
+}
+
+/// Wraps shelf item fragments in a YTM search response envelope.
+priv fn cand_test_ytm_doc(items_json: str) -> str {
+    let out = std.text.with_capacity(2048)
+    out.push("{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"contents\":[")
+    out.push(items_json)
+    out.push("]}}]}}}}]}}}")
+    out
+}
+
+/// Builds a TrackCandidate for testing.
+priv fn cand_test_make_cand(id: str, title: str, artist: str, dur: Option<u64>) -> TrackCandidate {
+    let artists = Vec.new<str>()
+    artists.push(artist.clone())
+    TrackCandidate {
+        provider_id: id.clone(),
+        title: title.clone(),
+        artists: artists,
+        album: .None,
+        duration_ms: dur,
+        isrc: .None,
+        explicit: .None,
+        artwork_url: .None,
+        edition_hints: extract_edition_hints(title, false, false, .None),
+    }
+}
+
+/// Builds a CandInput directly for testing (bypasses JSON parsing).
+priv fn cand_test_make_input(title: str, artist: str, dur: Option<u64>, isrc: Option<str>) -> CandInput {
+    let artists = Vec.new<str>()
+    artists.push(artist.clone())
+    CandInput {
+        title: title.clone(),
+        artists: artists,
+        album: .None,
+        duration_ms: dur,
+        isrc: isrc.clone(),
+        limit: 10,
+        verification_only: false,
+    }
+}
+
+// ---- Normalization --------------------------------------------------------------------------
+
+test "cand_normalize_simple lowercases and strips punctuation" {
+    assert cand_normalize_simple("Bohemian Rhapsody") == "bohemian rhapsody"
+    assert cand_normalize_simple("BOHEMIAN RHAPSODY") == "bohemian rhapsody"
+    assert cand_normalize_simple("Hello, World!") == "hello world"
+    assert cand_normalize_simple("  spaced   out  ") == "spaced out"
+    assert cand_normalize_simple("feat. Artist") == "feat artist"
+}
+
+test "cand_normalize_simple folds common accents" {
+    assert cand_normalize_simple("Beyoncé") == "beyonce"
+    assert cand_normalize_simple("Mötley Crüe") == "motley crue"
+    assert cand_normalize_simple("Émile") == "emile"
+}
+
+test "cand_normalize_simple preserves non-Latin scripts" {
+    assert cand_normalize_simple("怪物") == "怪物"
+    assert cand_normalize_simple("アイドル") == "アイドル"
+}
+
+test "cand_strip_parentheticals removes paren and bracket segments" {
+    assert cand_strip_parentheticals("Song (Official Video)") == "Song"
+    assert cand_strip_parentheticals("Song [Remastered]") == "Song"
+    assert cand_strip_parentheticals("Song (Live) [HD]") == "Song"
+    assert cand_strip_parentheticals("Song (feat. Artist)") == "Song"
+    assert cand_strip_parentheticals("(Only Parens)") == "(Only Parens)"
+    assert cand_strip_parentheticals("No parens here") == "No parens here"
+}
+
+test "cand_tokens_of filters short tokens" {
+    let toks = cand_tokens_of("bohemian rhapsody")
+    assert toks.len() == 2
+    assert toks[0] == "bohemian"
+    assert toks[1] == "rhapsody"
+    let toks2 = cand_tokens_of("a bb ccc")
+    assert toks2.len() == 2
+    assert toks2[0] == "bb"
+    assert toks2[1] == "ccc"
+    let toks3 = cand_tokens_of("a b c")
+    assert toks3.len() == 3
+}
+
+test "cand_contains_ascii_word respects word boundaries" {
+    assert cand_contains_ascii_word("this is live music", "live")
+    assert cand_contains_ascii_word("live at noon", "live")
+    assert !cand_contains_ascii_word("lively music", "live")
+    assert !cand_contains_ascii_word("olive oil", "live")
+    assert cand_contains_ascii_word("unplugged session", "unplugged")
+}
+
+test "cand_has_live_cue detects live keywords" {
+    assert cand_has_live_cue("Song (Live)")
+    assert cand_has_live_cue("Song (En Vivo)")
+    assert cand_has_live_cue("Song (Ao Vivo)")
+    assert cand_has_live_cue("Song (En Directo)")
+    assert cand_has_live_cue("Song (Unplugged)")
+    assert !cand_has_live_cue("Song (Studio)")
+    assert !cand_has_live_cue("Lively Song")
+}
+
+test "cand_is_karaoke_or_cover_text detects karaoke" {
+    assert cand_is_karaoke_or_cover_text("Song (Karaoke Version)")
+    assert cand_is_karaoke_or_cover_text("Song - Originally Performed By Artist")
+    assert cand_is_karaoke_or_cover_text("Song (Tribute To Artist)")
+    assert !cand_is_karaoke_or_cover_text("Song (Official Video)")
+}
+
+test "cand_normalize_isrc validates format" {
+    assert cand_normalize_isrc(.Some("GBUM71029604")) == .Some("GBUM71029604")
+    assert cand_normalize_isrc(.Some(" gbum71029604 ")) == .Some("GBUM71029604")
+    assert cand_normalize_isrc(.Some("FRABC1900001")) == .Some("FRABC1900001")
+    assert cand_normalize_isrc(.Some("bad")) is .None
+    assert cand_normalize_isrc(.Some("GBUM7102960")) is .None
+    assert cand_normalize_isrc(.Some("1BUM71029604")) is .None
+    assert cand_normalize_isrc(.None) is .None
+}
+
+test "cand_truncate_utf8 respects char boundaries" {
+    assert cand_truncate_utf8("hello", 10) == "hello"
+    assert cand_truncate_utf8("hello world", 5) == "hello"
+    assert cand_truncate_utf8("hello", 5) == "hello"
+}
+
+// ---- Input parsing ---------------------------------------------------------------------------
+
+test "cand_parse_candidates_input valid input" {
+    let json = "{\"title\":\"Bohemian Rhapsody\",\"artists\":[\"Queen\"],\"album\":\"A Night At The Opera\",\"durationMs\":354000,\"isrc\":\"GBUM71029604\",\"limit\":10}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_ok()
+    let .Ok(input) = result else { return }
+    assert input.title == "Bohemian Rhapsody"
+    assert input.artists.len() == 1
+    assert input.artists[0] == "Queen"
+    assert input.album == .Some("A Night At The Opera")
+    assert input.duration_ms == .Some(354_000)
+    assert input.isrc == .Some("GBUM71029604")
+    assert input.limit == 10
+    assert !input.verification_only
+}
+
+test "cand_parse_candidates_input rejects empty title" {
+    let json = "{\"title\":\"\",\"artists\":[\"Queen\"]}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.UnsupportedFormat
+}
+
+test "cand_parse_candidates_input rejects missing title" {
+    let json = "{\"artists\":[\"Queen\"]}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_err()
+}
+
+test "cand_parse_candidates_input rejects empty artists" {
+    let json = "{\"title\":\"Song\",\"artists\":[]}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_err()
+}
+
+test "cand_parse_candidates_input rejects missing artists" {
+    let json = "{\"title\":\"Song\"}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_err()
+}
+
+test "cand_parse_candidates_input rejects invalid limit" {
+    let json = "{\"title\":\"Song\",\"artists\":[\"A\"],\"limit\":0}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_err()
+    let json2 = "{\"title\":\"Song\",\"artists\":[\"A\"],\"limit\":51}"
+    let result2 = cand_parse_candidates_input(json2)
+    assert result2.is_err()
+}
+
+test "cand_parse_candidates_input defaults limit to 10" {
+    let json = "{\"title\":\"Song\",\"artists\":[\"A\"]}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_ok()
+    let .Ok(input) = result else { return }
+    assert input.limit == 10
+}
+
+test "cand_parse_candidates_input parses verificationOnly" {
+    let json = "{\"title\":\"Song\",\"artists\":[\"A\"],\"verificationOnly\":true}"
+    let result = cand_parse_candidates_input(json)
+    assert result.is_ok()
+    let .Ok(input) = result else { return }
+    assert input.verification_only
+}
+
+// ---- cand_parse_music_item ------------------------------------------------------------------
+
+test "cand_parse_music_item extracts song shelf item" {
+    let item_json = cand_test_shelf_item("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", "A Night At The Opera", "5:55", "MUSIC_VIDEO_TYPE_ATV")
+    let bytes = std.bytes.of_str(item_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(renderer) = obj_field(cursor, "musicResponsiveListItemRenderer") else {
+        assert false
+        return
+    }
+    let cand = cand_parse_music_item(renderer, .Songs)
+    assert cand is .Some(_)
+    let .Some(c) = cand else { return }
+    assert c.provider_id == "BSTsnWoslP4"
+    assert c.title == "Bohemian Rhapsody"
+    assert c.artists.len() >= 1
+    assert c.artists[0] == "Queen"
+    assert c.album == .Some("A Night At The Opera")
+    assert c.duration_ms == .Some(355_000)
+}
+
+test "cand_parse_music_item rejects invalid videoId" {
+    let item_json = cand_test_shelf_item("short", "Title", "Artist", "Album", "3:00", "")
+    let bytes = std.bytes.of_str(item_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(renderer) = obj_field(cursor, "musicResponsiveListItemRenderer") else {
+        assert false
+        return
+    }
+    let cand = cand_parse_music_item(renderer, .Songs)
+    assert cand is .None
+}
+
+test "cand_parse_music_item videos shelf rejects UGC uploads" {
+    let item_json = cand_test_shelf_item("AAAAAAAAAAA", "Cover Song", "Random User", "", "3:00", "MUSIC_VIDEO_TYPE_UGC")
+    let bytes = std.bytes.of_str(item_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(renderer) = obj_field(cursor, "musicResponsiveListItemRenderer") else {
+        assert false
+        return
+    }
+    let cand = cand_parse_music_item(renderer, .Videos)
+    assert cand is .None
+}
+
+test "cand_parse_music_item videos shelf accepts OMV" {
+    let item_json = cand_test_shelf_item("BtyHYIpykN0", "Au DD", "PNL", "", "4:51", "MUSIC_VIDEO_TYPE_OMV")
+    let bytes = std.bytes.of_str(item_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(renderer) = obj_field(cursor, "musicResponsiveListItemRenderer") else {
+        assert false
+        return
+    }
+    let cand = cand_parse_music_item(renderer, .Videos)
+    assert cand is .Some(_)
+    let .Some(c) = cand else { return }
+    assert c.provider_id == "BtyHYIpykN0"
+    assert c.duration_ms == .Some(291_000)
+}
+
+// ---- cand_parse_search_response ---------------------------------------------------------------
+
+test "cand_parse_search_response parses valid response" {
+    let item = cand_test_shelf_item("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", "A Night At The Opera", "5:55", "MUSIC_VIDEO_TYPE_ATV")
+    let body = cand_test_ytm_doc(item)
+    let bytes = std.bytes.of_str(body)
+    let result = cand_parse_search_response(bytes.view_of(), 10, .Songs)
+    assert result.is_ok()
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 1
+    assert cands[0].provider_id == "BSTsnWoslP4"
+}
+
+test "cand_parse_search_response rejects oversized body" {
+    let big = std.text.repeat(" ", 524_289)
+    let bytes = std.bytes.of_str(big)
+    let result = cand_parse_search_response(bytes.view_of(), 10, .Songs)
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_TOO_LARGE")
+}
+
+test "cand_parse_search_response rejects malformed JSON" {
+    let bytes = std.bytes.of_str("{bad")
+    let result = cand_parse_search_response(bytes.view_of(), 10, .Songs)
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "cand_parse_search_response rejects missing contents" {
+    let bytes = std.bytes.of_str("{}")
+    let result = cand_parse_search_response(bytes.view_of(), 10, .Songs)
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.provider_code == .Some("SEARCH_MALFORMED")
+}
+
+test "cand_parse_search_response handles empty shelf" {
+    let body = cand_test_ytm_doc("")
+    let bytes = std.bytes.of_str(body)
+    let result = cand_parse_search_response(bytes.view_of(), 10, .Songs)
+    assert result.is_ok()
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 0
+}
+
+test "cand_parse_search_response respects limit" {
+    let item1 = cand_test_shelf_item("AAAAAAAAAAA", "Song One", "Artist", "Album", "3:00", "")
+    let item2 = cand_test_shelf_item("BBBBBBBBBBB", "Song Two", "Artist", "Album", "3:00", "")
+    let item3 = cand_test_shelf_item("CCCCCCCCCCC", "Song Three", "Artist", "Album", "3:00", "")
+    let items = std.text.with_capacity(4096)
+    items.push(item1)
+    items.push(",")
+    items.push(item2)
+    items.push(",")
+    items.push(item3)
+    let body = cand_test_ytm_doc(items)
+    let bytes = std.bytes.of_str(body)
+    let result = cand_parse_search_response(bytes.view_of(), 2, .Songs)
+    assert result.is_ok()
+    let .Ok(cands) = result else { return }
+    assert cands.len() == 2
+}
+
+// ---- Plausibility ------------------------------------------------------------------------------
+
+test "cand_is_candidate_plausible accepts exact match" {
+    let input = cand_test_make_input("Bohemian Rhapsody", "Queen", .Some(354_000), .None)
+    let target = cand_make_normalized_target(input)
+    let cand = cand_test_make_cand("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", .Some(355_000))
+    assert cand_is_candidate_plausible(target, cand)
+}
+
+test "cand_is_candidate_plausible rejects duration mismatch over 15s" {
+    let input = cand_test_make_input("Song", "Artist", .Some(200_000), .None)
+    let target = cand_make_normalized_target(input)
+    let cand = cand_test_make_cand("AAAAAAAAAAA", "Song", "Artist", .Some(100_000))
+    assert !cand_is_candidate_plausible(target, cand)
+}
+
+test "cand_is_candidate_plausible rejects karaoke for non-karaoke target" {
+    let input = cand_test_make_input("Song", "Artist", .None, .None)
+    let target = cand_make_normalized_target(input)
+    let cand = cand_test_make_cand("AAAAAAAAAAA", "Song (Karaoke Version)", "Artist", .None)
+    assert !cand_is_candidate_plausible(target, cand)
+}
+
+test "cand_is_candidate_plausible rejects wrong artist" {
+    let input = cand_test_make_input("Song", "Queen", .None, .None)
+    let target = cand_make_normalized_target(input)
+    let cand = cand_test_make_cand("AAAAAAAAAAA", "Song", "Someone Else", .None)
+    assert !cand_is_candidate_plausible(target, cand)
+}
+
+test "cand_is_candidate_plausible rejects wrong title" {
+    let input = cand_test_make_input("Bohemian Rhapsody", "Queen", .None, .None)
+    let target = cand_make_normalized_target(input)
+    let cand = cand_test_make_cand("AAAAAAAAAAA", "Completely Different Song", "Queen", .None)
+    assert !cand_is_candidate_plausible(target, cand)
+}
+
+test "cand_title_plausible_target handles parenthetical stripping" {
+    let input = cand_test_make_input("Song", "Artist", .None, .None)
+    let target = cand_make_normalized_target(input)
+    assert cand_title_plausible_target(target, "Song (Official Video)")
+    assert cand_title_plausible_target(target, "Song [Remastered]")
+    assert cand_title_plausible_target(target, "Song")
+}
+
+// ---- Scoring & ranking --------------------------------------------------------------------------
+
+test "cand_score_candidate ranks exact title match highest" {
+    let input = cand_test_make_input("Bohemian Rhapsody", "Queen", .Some(354_000), .None)
+    let target = cand_make_normalized_target(input)
+    let exact = cand_test_make_cand("AAAAAAAAAAA", "Bohemian Rhapsody", "Queen", .Some(354_000))
+    let partial = cand_test_make_cand("BBBBBBBBBBB", "Bohemian Rhapsody (Remastered)", "Queen", .Some(354_000))
+    assert cand_score_candidate(target, exact) > cand_score_candidate(target, partial)
+}
+
+test "cand_score_candidate rewards duration proximity" {
+    let input = cand_test_make_input("Song", "Artist", .Some(200_000), .None)
+    let target = cand_make_normalized_target(input)
+    let close = cand_test_make_cand("AAAAAAAAAAA", "Song", "Artist", .Some(201_000))
+    let far = cand_test_make_cand("BBBBBBBBBBB", "Song", "Artist", .Some(210_000))
+    assert cand_score_candidate(target, close) > cand_score_candidate(target, far)
+}
+
+test "cand_rank_candidates sorts by descending score" {
+    let input = cand_test_make_input("Song", "Artist", .Some(200_000), .None)
+    let target = cand_make_normalized_target(input)
+    let low = cand_test_make_cand("CCCCCCCCCCC", "Song (Live)", "Other", .Some(100_000))
+    let high = cand_test_make_cand("AAAAAAAAAAA", "Song", "Artist", .Some(200_000))
+    let mid = cand_test_make_cand("BBBBBBBBBBB", "Song", "Artist", .Some(210_000))
+    let cands = Vec.new<TrackCandidate>()
+    cands.push(low)
+    cands.push(high)
+    cands.push(mid)
+    let ranked = cand_rank_candidates(target, move cands)
+    assert ranked.len() == 3
+    assert ranked[0].provider_id == "AAAAAAAAAAA"
+}
+
+// ---- Merge & dedup ------------------------------------------------------------------------------
+
+test "cand_merge_candidates dedups by provider_id" {
+    let input = cand_test_make_input("Song", "Artist", .None, .None)
+    let target = cand_make_normalized_target(input)
+    let cand_a = cand_test_make_cand("AAAAAAAAAAA", "Song", "Artist", .None)
+    let cand_b = cand_test_make_cand("BBBBBBBBBBB", "Song", "Artist", .None)
+    // Duplicate id with an implausible title -> goes to fallback_rest, processed after primary.
+    let dup_a = cand_test_make_cand("AAAAAAAAAAA", "Completely Different Track", "Other", .None)
+
+    let primary = Vec.new<TrackCandidate>()
+    primary.push(cand_a)
+    primary.push(cand_b)
+    let batch = Vec.new<TrackCandidate>()
+    batch.push(dup_a)
+    let fallbacks = Vec.new<Vec<TrackCandidate>>()
+    fallbacks.push(batch)
+
+    let merged = cand_merge_candidates(target, move primary, move fallbacks, 10)
+    assert merged.len() == 2
+    let found_a = false
+    for c in merged {
+        if c.provider_id == "AAAAAAAAAAA" {
+            assert c.title == "Song"
+            found_a = true
+        }
+    }
+    assert found_a
+}
+
+test "cand_merge_candidates respects limit" {
+    let input = cand_test_make_input("Song", "Artist", .None, .None)
+    let target = cand_make_normalized_target(input)
+    let cands = Vec.new<TrackCandidate>()
+    for i in 0..10 {
+        let id = std.text.with_capacity(11)
+        id.push("AAAAAAAAAA")
+        id.push(std.text.from_scalar((48 + i).to_u32()))
+        cands.push(cand_test_make_cand(id, "Song", "Artist", .None))
+    }
+    let empty_fb = Vec.new<Vec<TrackCandidate>>()
+    let merged = cand_merge_candidates(target, move cands, move empty_fb, 3)
+    assert merged.len() == 3
+}
+
+// ---- handle_candidates: budget enforcement -------------------------------------------------------
+
+test "handle_candidates plausible primary uses exactly 1 call" {
+    let item = cand_test_shelf_item("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", "A Night At The Opera", "5:55", "MUSIC_VIDEO_TYPE_ATV")
+    let body = cand_test_ytm_doc(item)
+    let calls = Vec.new<str>()
+    let input_json = "{\"title\":\"Bohemian Rhapsody\",\"artists\":[\"Queen\"],\"durationMs\":354000}"
+    let result = handle_candidates(input_json, .None, .None, { req =>
+        calls.push(req.url.clone())
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    assert result.is_ok()
+    assert calls.len() == 1
+}
+
+test "handle_candidates never exceeds MAX_CANDIDATE_SEARCH_CALLS" {
+    let item = cand_test_shelf_item("AAAAAAAAAAA", "Unrelated Song", "Other Artist", "Other Album", "1:00", "")
+    let body = cand_test_ytm_doc(item)
+    let calls = Vec.new<str>()
+    let input_json = "{\"title\":\"Obscure Track\",\"artists\":[\"Unknown Artist\"],\"durationMs\":200000,\"isrc\":\"GBUM71029604\",\"album\":\"Some Album\"}"
+    let _ = handle_candidates(input_json, .None, .None, { req =>
+        calls.push(req.url.clone())
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    assert calls.len() <= 4
+    assert calls.len() >= 1
+}
+
+test "handle_candidates enforces budget with many fallbacks available" {
+    let item = cand_test_shelf_item("AAAAAAAAAAA", "Wrong", "Nobody", "Nothing", "1:00", "")
+    let body = cand_test_ytm_doc(item)
+    let call_count = Vec.new<u64>()
+    call_count.push(0)
+    let input_json = "{\"title\":\"Song (Live)\",\"artists\":[\"Artist\"],\"album\":\"Live Album\",\"durationMs\":200000,\"isrc\":\"FRABC1900001\"}"
+    let _ = handle_candidates(input_json, .None, .None, { _req =>
+        let cur = call_count[0]
+        call_count[0] = cur + 1
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+    })
+    assert call_count[0] <= 4
+}
+
+// ---- handle_candidates: web recovery -------------------------------------------------------------
+
+test "handle_candidates invokes web recovery when music search misses and no duration" {
+    let empty_body = cand_test_ytm_doc("")
+    let web_body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[{\"text\":\"Obscure Track\"}]},\"ownerText\":{\"runs\":[{\"text\":\"Unknown Artist\"}]},\"lengthText\":{\"simpleText\":\"3:30\"}}}]}}]}}}}}}"
+    let calls = Vec.new<str>()
+    let input_json = "{\"title\":\"Obscure Track\",\"artists\":[\"Unknown Artist\"]}"
+    let _ = handle_candidates(input_json, .None, .None, { req =>
+        calls.push(req.url.clone())
+        if req.url == WEB_SEARCH_URL {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(web_body) }
+        } else {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(empty_body) }
+        }
+    })
+    let hit_web = false
+    for u in calls {
+        if u == WEB_SEARCH_URL { hit_web = true }
+    }
+    assert hit_web
+}
+
+test "handle_candidates verificationOnly goes straight to web recovery" {
+    let web_body = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"title\":{\"runs\":[{\"text\":\"Song\"}]},\"ownerText\":{\"runs\":[{\"text\":\"Artist\"}]},\"lengthText\":{\"simpleText\":\"3:30\"}}}]}}]}}}}}}"
+    let calls = Vec.new<str>()
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"],\"verificationOnly\":true,\"durationMs\":210000}"
+    let result = handle_candidates(input_json, .None, .None, { req =>
+        calls.push(req.url.clone())
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(web_body) }
+    })
+    assert result.is_ok()
+    assert calls.len() == 1
+    assert calls[0] == WEB_SEARCH_URL
+}
+
+// ---- handle_candidates: no_match & errors ----------------------------------------------------------
+
+test "handle_candidates returns no_match when nothing found" {
+    let empty_ytm = cand_test_ytm_doc("")
+    let empty_web = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[]}}]}}}}}}"
+    let input_json = "{\"title\":\"Obscure\",\"artists\":[\"Nobody\"]}"
+    let result = handle_candidates(input_json, .None, .None, { req =>
+        if req.url == WEB_SEARCH_URL {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(empty_web) }
+        } else {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(empty_ytm) }
+        }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.NoMatch
+}
+
+test "handle_candidates propagates 429 on primary search" {
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"]}"
+    let result = handle_candidates(input_json, .None, .None, { _req =>
+        HttpRes { status: 429, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.RateLimited
+    assert e.provider_code == .Some("HTTP_429")
+}
+
+test "handle_candidates propagates 503 on primary search" {
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"]}"
+    let result = handle_candidates(input_json, .None, .None, { _req =>
+        HttpRes { status: 503, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+    assert e.provider_code == .Some("HTTP_503")
+}
+
+test "handle_candidates propagates malformed primary response" {
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"]}"
+    let result = handle_candidates(input_json, .None, .None, { _req =>
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{bad") }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+}
+
+test "handle_candidates degrades gracefully on fallback 429 with primary candidates" {
+    let item = cand_test_shelf_item("AAAAAAAAAAA", "Unrelated", "Other", "Other", "1:00", "")
+    let body = cand_test_ytm_doc(item)
+    let call_count = Vec.new<u64>()
+    call_count.push(0)
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"],\"isrc\":\"GBUM71029604\"}"
+    let result = handle_candidates(input_json, .None, .None, { _req =>
+        let cur = call_count[0]
+        call_count[0] = cur + 1
+        if cur == 0 {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(body) }
+        } else {
+            HttpRes { status: 429, headers_json: "{}", body: std.bytes.of_str("{}") }
+        }
+    })
+    assert result.is_ok()
+}
+
+test "handle_candidates returns error when all searches fail and no candidates" {
+    let input_json = "{\"title\":\"Song\",\"artists\":[\"Artist\"],\"isrc\":\"GBUM71029604\"}"
+    let call_count = Vec.new<u64>()
+    call_count.push(0)
+    let result = handle_candidates(input_json, .None, .None, { _req =>
+        let cur = call_count[0]
+        call_count[0] = cur + 1
+        if cur == 0 {
+            HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str(cand_test_ytm_doc("")) }
+        } else {
+            HttpRes { status: 503, headers_json: "{}", body: std.bytes.of_str("{}") }
+        }
+    })
+    assert result.is_err()
+    let .Err(e) = result else { return }
+    assert e.code == vehicoule.sdk.contract.ErrorCode.Transient
+}
+
+test "handle_candidates validates input before any HTTP call" {
+    let calls = Vec.new<str>()
+    let result = handle_candidates("{\"title\":\"\",\"artists\":[\"A\"]}", .None, .None, { req =>
+        calls.push(req.url.clone())
+        HttpRes { status: 200, headers_json: "{}", body: std.bytes.of_str("{}") }
+    })
+    assert result.is_err()
+    assert calls.len() == 0
+}
+
+// ---- Output encoding ------------------------------------------------------------------------------
+
+test "cand_encode_candidates_result produces valid JSON" {
+    let cands = Vec.new<TrackCandidate>()
+    cands.push(cand_test_make_cand("BSTsnWoslP4", "Bohemian Rhapsody", "Queen", .Some(355_000)))
+    let json = cand_encode_candidates_result(cands)
+    assert json.contains("\"candidates\":[")
+    assert json.contains("\"providerId\":\"BSTsnWoslP4\"")
+    assert json.contains("\"title\":\"Bohemian Rhapsody\"")
+    assert json.contains("]}")
+}
+
+test "cand_encode_candidates_result handles empty list" {
+    let json = cand_encode_candidates_result(Vec.new<TrackCandidate>())
+    assert json == "{\"candidates\":[]}"
+}
+
+// ---- cand_infer_regional_locale ---------------------------------------------------------------------
+
+test "cand_infer_regional_locale detects Japanese script" {
+    let input = cand_test_make_input("アイドル", "YOASOBI", .None, .None)
+    let locale = cand_infer_regional_locale(input)
+    assert locale == .Some(("ja", "JP"))
+}
+
+test "cand_infer_regional_locale detects Korean script" {
+    let input = cand_test_make_input("노래", "Artist", .None, .None)
+    let locale = cand_infer_regional_locale(input)
+    assert locale == .Some(("ko", "KR"))
+}
+
+test "cand_infer_regional_locale uses ISRC country" {
+    let input = cand_test_make_input("Song", "Artist", .None, .Some("FRABC1900001"))
+    let locale = cand_infer_regional_locale(input)
+    assert locale == .Some(("fr", "FR"))
+}
+
+test "cand_infer_regional_locale returns None for plain Latin input" {
+    let input = cand_test_make_input("Song", "Artist", .None, .None)
+    let locale = cand_infer_regional_locale(input)
+    assert locale is .None
+}

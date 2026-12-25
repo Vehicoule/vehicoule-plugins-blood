@@ -1,0 +1,408 @@
+namespace vehicoule.sdk.contract
+
+// Shared Contract v1 wire types and helpers for Vehicoule Blood plugins.
+// Matches contract/CONTRACT.md (wire 1.0 / 1.1), the additive wire 1.2 draft in
+// contract/EXPLORE-1.2.md, and the Rust reference in
+// vehicule-plugins/crates/vehicoule-contract/src/lib.rs.
+//
+// Optional fields are omitted rather than emitted as explicit `null`
+// (canonical JSON profile). Errors are always reported via the JSON envelope
+// because the wasmi conformance runner treats `error_set` as a no-op.
+
+// ---- Wire versions -----------------------------------------------------------
+
+pub const CONTRACT_VERSION_1_0: str = "1.0"
+pub const CONTRACT_VERSION_1_1: str = "1.1"
+pub const CONTRACT_VERSION_1_2: str = "1.2"
+pub const FALLBACK_WIRE_VERSION: str = "1.0"
+pub const CONTRACT_MAJOR: u64 = 1
+
+/// Minor-version ceilings a plugin declares as its `max_minor` when calling
+/// `parse_invoke_request` / `negotiate_version` (wire 1.0 / 1.1 / 1.2).
+pub const CONTRACT_MINOR_1_0: u64 = 0
+pub const CONTRACT_MINOR_1_1: u64 = 1
+pub const CONTRACT_MINOR_1_2: u64 = 2
+
+/// Upper bound applied to any upstream Retry-After value (1 hour).
+pub const MAX_RETRY_AFTER_MS: u64 = 3_600_000
+/// Maximum `limit` accepted by search/candidates/lyricsSearch methods.
+pub const MAX_LIMIT: u64 = 50
+
+// ---- Error codes -------------------------------------------------------------
+
+/// Shared error codes. Wire format is snake_case (CONTRACT.md §4).
+/// `PluginFailure` is host-owned; plugins MUST never emit it.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum ErrorCode {
+    NoMatch
+    Unavailable
+    Offline
+    RateLimited
+    Transient
+    UnsupportedFormat
+    PluginFailure
+}
+
+pub fn ErrorCode.wire(code: ErrorCode) -> str {
+    match code {
+        .NoMatch => "no_match"
+        .Unavailable => "unavailable"
+        .Offline => "offline"
+        .RateLimited => "rate_limited"
+        .Transient => "transient"
+        .UnsupportedFormat => "unsupported_format"
+        .PluginFailure => "plugin_failure"
+    }
+}
+
+/// Whether the Rust reference marks this code as retryable by default.
+pub fn ErrorCode.default_retryable(code: ErrorCode) -> bool {
+    match code {
+        .RateLimited | .Transient | .Offline => true
+        _ => false
+    }
+}
+
+// ---- Plugin error ------------------------------------------------------------
+
+/// A plugin-domain error carried inside the JSON envelope.
+/// Optional fields are omitted when `.None` (never emitted as `null`).
+/// `subcode` is intentionally absent: guests may not emit it (host-owned).
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PluginError {
+    pub code: ErrorCode
+    pub message: str
+    @std.Json(omit_empty: true)
+    pub retry_after_ms: Option<u64>
+    @std.Json(omit_empty: true)
+    pub provider_code: Option<str>
+    @std.Json(omit_empty: true)
+    pub retryable: Option<bool>
+}
+
+pub fn PluginError.new(code: ErrorCode, move message: str) -> PluginError {
+    PluginError {
+        code: code,
+        message: move message,
+        retry_after_ms: .None,
+        provider_code: .None,
+        retryable: .Some(ErrorCode.default_retryable(code)),
+    }
+}
+
+pub fn PluginError.unsupported(move message: str) -> PluginError {
+    PluginError.new(.UnsupportedFormat, move message)
+}
+
+pub fn PluginError.no_match(move message: str) -> PluginError {
+    PluginError.new(.NoMatch, move message)
+}
+
+pub fn PluginError.unavailable(move message: str) -> PluginError {
+    PluginError.new(.Unavailable, move message)
+}
+
+pub fn PluginError.transient(move message: str) -> PluginError {
+    PluginError.new(.Transient, move message)
+}
+
+pub fn PluginError.rate_limited(move message: str, retry_after_ms: Option<u64>) -> PluginError {
+    PluginError {
+        code: .RateLimited,
+        message: move message,
+        retry_after_ms: retry_after_ms,
+        provider_code: .None,
+        retryable: .Some(true),
+    }
+}
+
+pub fn PluginError.with_provider_code(move this: PluginError, move code: str) -> PluginError {
+    this.provider_code = .Some(move code)
+    move this
+}
+
+// ---- Envelope helpers --------------------------------------------------------
+
+/// Wraps a pre-encoded JSON result object in a success envelope.
+/// `result_json` must be a complete JSON value (typically an object).
+pub fn ok_envelope(version: str, result_json: str) -> str {
+    "{\"contractVersion\":\"$version\",\"ok\":true,\"result\":${result_json.trim()}}"
+}
+
+/// Serializes an error envelope at the given wire version.
+/// Always use this for errors: `error_set` is a no-op in the conformance runner.
+pub fn err_envelope(version: str, err: PluginError) -> str {
+    let err_json = std.json.encode(err)
+    "{\"contractVersion\":\"$version\",\"ok\":false,\"error\":$err_json}"
+}
+
+// ---- Version negotiation -----------------------------------------------------
+
+/// Checks canonical `major.minor` component: all digits, no leading zeros,
+/// at most 9 chars (CONTRACT.md §1).
+priv fn is_canonical_component(s: str) -> bool {
+    if s.is_empty() || s.len() > 9 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    if s.len() > 1 && s.byte(0) == '0' { return false }
+    true
+}
+
+/// Wire-version negotiation (CONTRACT.md §1, extended by EXPLORE-1.2.md §1):
+/// a plugin accepts the same major and any minor up to its own `max_minor`
+/// (e.g. `CONTRACT_MINOR_1_0`/`CONTRACT_MINOR_1_1`/`CONTRACT_MINOR_1_2`), and
+/// answers with the version it was asked for. Anything else gets
+/// `unsupported_format` in a `"1.0"` envelope.
+pub fn negotiate_version(version: str, max_minor: u64) -> Result<str, PluginError> {
+    let parts = version.split(".")
+    if parts.len() != 2 {
+        return .Err(PluginError.unsupported("Unsupported contractVersion"))
+    }
+    let major_str = parts[0]
+    let minor_str = parts[1]
+    if !is_canonical_component(major_str) || !is_canonical_component(minor_str) {
+        return .Err(PluginError.unsupported("Unsupported contractVersion"))
+    }
+    let major = std.num.parse_u64(major_str) catch {
+        std.Malformed { .. } => return .Err(PluginError.unsupported("Unsupported contractVersion"))
+        std.Overflow { .. } => return .Err(PluginError.unsupported("Unsupported contractVersion"))
+    }
+    let minor = std.num.parse_u64(minor_str) catch {
+        std.Malformed { .. } => return .Err(PluginError.unsupported("Unsupported contractVersion"))
+        std.Overflow { .. } => return .Err(PluginError.unsupported("Unsupported contractVersion"))
+    }
+    if major != CONTRACT_MAJOR || minor > max_minor {
+        return .Err(PluginError.unsupported("Unsupported contractVersion"))
+    }
+    .Ok(version.clone())
+}
+
+/// Extracts the minor component from a canonical `major.minor` wire version
+/// string (CONTRACT.md §1). Returns `.None` for non-canonical input or a major
+/// other than `CONTRACT_MAJOR`. Use this to gate version-specific methods and
+/// fields on the negotiated version, e.g.
+/// `(dispatch_minor(req.version) ?? 0) >= CONTRACT_MINOR_1_2` for wire 1.2
+/// surfaces (EXPLORE-1.2.md §1.4).
+pub fn dispatch_minor(version: str) -> Option<u64> {
+    let parts = version.split(".")
+    if parts.len() != 2 { return .None }
+    let major_str = parts[0]
+    let minor_str = parts[1]
+    if !is_canonical_component(major_str) || !is_canonical_component(minor_str) {
+        return .None
+    }
+    let major = std.num.parse_u64(major_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if major != CONTRACT_MAJOR { return .None }
+    let minor = std.num.parse_u64(minor_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(minor)
+}
+
+// ---- InvokeRequest parsing ---------------------------------------------------
+
+/// Parsed `InvokeRequest` ready for method dispatch.
+pub struct InvokeRequest {
+    pub version: str
+    pub method: str
+    /// Raw JSON text of the `params` value (guaranteed to be a JSON object).
+    pub params_json: str
+}
+
+/// Parses the invoke input envelope, negotiates the wire version up to
+/// `max_minor`, and validates that `params` is a JSON object.
+///
+/// On failure returns a `PluginError` that the caller should wrap with
+/// `err_envelope(FALLBACK_WIRE_VERSION, ...)`.
+pub fn parse_invoke_request(raw_input: [u8], max_minor: u64) -> Result<InvokeRequest, PluginError> {
+    let cursor = std.json.Cursor.new(raw_input)
+    let version_opt = cursor.opt_str("contractVersion") catch { std.json.Bad { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let .Some(version) = version_opt else {
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let negotiated = match negotiate_version(version, max_minor) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let method_opt = cursor.opt_str("method") catch { std.json.Bad { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let .Some(method) = method_opt else {
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let params_opt = cursor.opt_field("params") catch { std.json.Bad { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let .Some(params_cursor) = params_opt else {
+        return .Err(PluginError.unsupported("Invoke params must be a JSON object"))
+    }
+    let params_kind = params_cursor.kind() catch { std.json.Bad { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    if params_kind != .Object {
+        return .Err(PluginError.unsupported("Invoke params must be a JSON object"))
+    }
+    let params_raw = params_cursor.raw() catch { std.json.Bad { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    let params_str = std.text.from_utf8_slice(params_raw) catch { std.Malformed { .. } =>
+        return .Err(PluginError.unsupported("Invalid invoke request JSON"))
+    }
+    .Ok(InvokeRequest {
+        version: negotiated,
+        method: method,
+        params_json: params_str,
+    })
+}
+
+// ---- non_null / bounded field helpers ----------------------------------------
+//
+// Contract rule: optional input fields may be omitted (-> `.None`) but an
+// explicit JSON `null` is an error when the field requires non-null.
+
+/// Reads an optional string field. Absent -> `.None`. Present and non-null ->
+/// `.Some(value)`. Present but explicit `null` -> fails (caller maps to
+/// `unsupported_format`).
+pub fn non_null_str(cursor: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null {
+        fail std.json.Bad { at: fc.offset(), field: .Some(key.clone()), expected: "non-null value", found: .Null }
+    }
+    .Some(fc.as_str()?)
+}
+
+/// Reads an optional u64 field with the same non_null semantics.
+pub fn non_null_u64(cursor: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null {
+        fail std.json.Bad { at: fc.offset(), field: .Some(key.clone()), expected: "non-null value", found: .Null }
+    }
+    .Some(fc.as_u64()?)
+}
+
+/// Reads an optional bool field with the same non_null semantics.
+pub fn non_null_bool(cursor: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let field = cursor.get_field(key)?
+    let .Some(fc) = field else { return .None }
+    if fc.kind()? == .Null {
+        fail std.json.Bad { at: fc.offset(), field: .Some(key.clone()), expected: "non-null value", found: .Null }
+    }
+    .Some(fc.as_bool()?)
+}
+
+/// Validates that a string field does not exceed `max_bytes` (CONTRACT.md §2
+/// bounded decoders). Returns `unsupported_format` on violation.
+pub fn check_len(field: str, value: str, max_bytes: u64) -> Result<(), PluginError> {
+    if value.len() > max_bytes {
+        return .Err(PluginError.unsupported("$field exceeds $max_bytes bytes"))
+    }
+    .Ok(())
+}
+
+/// Validates a `limit` against the contract v1 range (`1..=50`).
+pub fn check_limit(limit: u64) -> Result<u64, PluginError> {
+    if limit < 1 || limit > MAX_LIMIT {
+        return .Err(PluginError.unsupported("limit must be between 1 and $MAX_LIMIT"))
+    }
+    .Ok(limit)
+}
+
+// ---- Retry-After / IMF-fixdate -----------------------------------------------
+
+/// Parses ASCII digits from `bytes[start..end]` into an i64.
+/// Returns `.None` if any byte is not a digit.
+priv fn parse_digits(bytes: [u8], start: u64, end: u64) -> Option<i64> {
+    let val: i64 = 0
+    for i in start..end {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        val = val * 10 + (c - '0').to_i64()
+    }
+    .Some(val)
+}
+
+/// Parses RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
+/// seconds. Returns `.None` on any format violation.
+pub fn parse_imf_fixdate(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s)
+    if b.len() != 29 { return .None }
+    // Format: "Www, DD Mmm YYYY HH:MM:SS GMT"
+    if b[3] != ',' || b[4] != ' ' || b[7] != ' ' || b[11] != ' ' || b[16] != ' '
+        || b[19] != ':' || b[22] != ':' || b[25] != ' ' {
+        return .None
+    }
+    if b[26] != 'G' || b[27] != 'M' || b[28] != 'T' { return .None }
+
+    let .Some(day) = parse_digits(b.view_of(), 5, 7) else { return .None }
+    let .Some(year) = parse_digits(b.view_of(), 12, 16) else { return .None }
+    let .Some(hh) = parse_digits(b.view_of(), 17, 19) else { return .None }
+    let .Some(mm) = parse_digits(b.view_of(), 20, 22) else { return .None }
+    let .Some(ss) = parse_digits(b.view_of(), 23, 25) else { return .None }
+
+    // Month name at [8, 11).
+    let month_str = s[8..11]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month: i64 = 0
+    for i in 0..12 {
+        if months[i] == month_str { month = i.to_i64() + 1; break }
+    }
+    if month == 0 { return .None }
+
+    if day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 { return .None }
+
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146_097 + doe - 719_468
+    .Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+/// Parses a `Retry-After` header value into milliseconds, capped at
+/// `MAX_RETRY_AFTER_MS` (1 hour).
+///
+/// Accepts either delta-seconds (non-negative integer, at most 10 digits) or
+/// an IMF-fixdate measured against `now_epoch_secs` (typically parsed from the
+/// response `Date` header; plugins have no clock). Returns `.None` when the
+/// value is invalid or an HTTP-date is given without a reference time.
+pub fn parse_retry_after_ms(header_val: str, now_epoch_secs: Option<i64>) -> Option<u64> {
+    let value = header_val.trim()
+    if value.is_empty() { return .None }
+
+    // Delta-seconds: all digits, at most 10 chars.
+    let is_digits = value.len() <= 10
+    if is_digits {
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if c < '0' || c > '9' { is_digits = false; break }
+        }
+    }
+    if is_digits {
+        let secs = std.num.parse_u64(value) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(std.num.min(secs * 1_000, MAX_RETRY_AFTER_MS))
+    }
+
+    // IMF-fixdate: measure against the reference time.
+    let .Some(target) = parse_imf_fixdate(value) else { return .None }
+    let .Some(now) = now_epoch_secs else { return .None }
+    let diff_secs = if target > now { target - now } else { 0 }
+    .Some(std.num.min(diff_secs.to_u64() * 1_000, MAX_RETRY_AFTER_MS))
+}

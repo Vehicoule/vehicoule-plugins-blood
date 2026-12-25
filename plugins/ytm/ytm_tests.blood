@@ -1,0 +1,564 @@
+namespace vehicoule.plugins.ytm
+
+// Unit tests for plugins/ytm/ytm.blood (Wave 3B dispatcher). Run with:
+// blood test plugins/ytm/ytm_tests.blood
+//
+// Same namespace as ytm.blood so the priv helpers stay testable without
+// widening the package API. All helper names carry the `ytm_test_` prefix
+// and all test names carry the "ytm dispatch" prefix: this namespace is
+// shared with the other Wave 2 modules and top-level names must not collide.
+//
+// Coverage:
+// - manifest dispatch at 1.0 / 1.1 / 1.2 with field assertions (id, version,
+//   contractVersion, capabilities incl. catalog-explore, httpAllowlist)
+// - wire-version negotiation: bad versions (2.0, 1.00, 1, 1.3) rejected with
+//   unsupported_format in a "1.0" envelope
+// - unknown method → unsupported_format at the negotiated version
+// - 1.1+ catalog methods gated at 1.0 (unsupported_format, zero network)
+// - 1.2+ explore methods gated at 1.0 and 1.1 (unsupported_format, zero network)
+// - search kind gated below 1.2 (EXPLORE-1.2.md §1.3): non-track kinds refused
+//   pre-network at 1.0/1.1, omitted kind defaults to a track-filtered search,
+//   the gate is inert at 1.2, and 1.0/1.1 search output carries no
+//   wire-1.2-only SearchItem fields (subtitle, year, itemCount, browseId)
+// - 1.0+ operations dispatch at all three wire versions
+// - persistent VisitorState across warmUp → resolve on the same "instance"
+//   (the dispatcher-level R2 flow: warmUp caches VD1, resolve uses it, a
+//   LOGIN_REQUIRED triggers exactly one refresh to VD2, and the updated
+//   visitor state is visible to the caller after invoke_bytes_with returns)
+
+// ---- Helpers -------------------------------------------------------------------------
+
+priv const YTM_TEST_VD1: str = "CgtDQUNIRURfVklTSVRPUl9EMQ%3D%3D"
+priv const YTM_TEST_VD2: str = "CgtGUkVTSF9WSVNJVE9SX0Qy%3D%3D"
+
+priv fn ytm_test_res(status: u64, headers_json: str, body: str) -> HttpRes {
+    HttpRes {
+        status: status,
+        headers_json: headers_json.clone(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+/// Extracts the request body as a string (lossy; test-only helper).
+priv fn ytm_test_body_of(req: HttpReq) -> str {
+    std.text.from_utf8_lossy(req.body.view_of())
+}
+
+/// The /sw.js_data body carrying `token` at [0][2][0][0][13].
+priv fn ytm_test_sw_js_body(token: str) -> str {
+    ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"US\",null,\"192.0.2.1\",null,null,null,null,null,null,null,\"Apple\",\"\",\"${token}\",\"Mozilla/5.0 (scrubbed)\"]]]]]"
+}
+
+/// A minimal OK player response with one audio stream.
+priv fn ytm_test_player_ok_body() -> str {
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[{\"itag\":251,\"url\":\"https://scrubbed.googlevideo.com/videoplayback?expire=1795515769&itag=251&scrubbed=1\",\"mimeType\":\"audio/webm\",\"bitrate\":148439,\"contentLength\":\"5954015\"}]},\"videoDetails\":{\"videoId\":\"BSTsnWoslP4\",\"title\":\"Bohemian Rhapsody\",\"author\":\"Queen\"}}"
+}
+
+/// A LOGIN_REQUIRED player response.
+priv fn ytm_test_player_login_required_body() -> str {
+    "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm your age\"}}"
+}
+
+/// A minimal OK search response with one track item (self-contained mirror
+/// of the search_tests.blood fixtures: artist + album + duration subtitle
+/// runs, playlistItemData.videoId, artwork thumbnail).
+priv fn ytm_test_search_track_body() -> str {
+    "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{},{\"musicShelfRenderer\":{\"contents\":[{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Bohemian Rhapsody\",\"navigationEndpoint\":{}}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Queen\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"A Night At The Opera\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"5:55\"}]}}}],\"playlistItemData\":{\"videoId\":\"BSTsnWoslP4\"},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://lh3.googleusercontent.com/a=w226-h226-l90-rj\",\"width\":226,\"height\":226}]}}}}}]}}]}}}}]}}}"
+}
+
+/// A fetch that fails any call: proves a code path never touches the network.
+priv fn ytm_test_no_net_fetch(req: HttpReq) -> HttpRes {
+    HttpRes {
+        status: 0,
+        headers_json: "{}",
+        body: Vec.new<u8>(),
+    }
+}
+
+/// Invokes the dispatcher with no network and a fresh visitor state.
+priv fn ytm_test_invoke(input: str) -> str {
+    let visitor = VisitorState { visitor_data: .None }
+    invoke_bytes_with(std.bytes.of_str(input).view_of(), mut visitor, { req => ytm_test_no_net_fetch(req) })
+}
+
+// ---- Manifest -------------------------------------------------------------------------
+
+test "ytm dispatch manifest at 1.0 returns ok with correct fields" {
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":{}}")
+    assert out.contains("\"contractVersion\":\"1.0\"")
+    assert out.contains("\"ok\":true")
+    assert out.contains("\"id\":\"org.vehicoule.ytm\"")
+    assert out.contains("\"version\":\"0.5.0\"")
+    assert out.contains("\"contractVersion\":\"1.2\"")
+    assert out.contains("\"catalog-explore\"")
+    assert out.contains("\"catalog\"")
+    assert out.contains("\"search\"")
+    assert out.contains("\"candidates\"")
+    assert out.contains("\"resolve-stream\"")
+    assert out.contains("\"lyrics-search\"")
+    assert out.contains("\"*.youtube.com\"")
+    assert out.contains("\"*.googlevideo.com\"")
+}
+
+test "ytm dispatch manifest at 1.1 returns ok" {
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.1\",\"method\":\"manifest\",\"params\":{}}")
+    assert out.contains("\"contractVersion\":\"1.1\"")
+    assert out.contains("\"ok\":true")
+    assert out.contains("\"id\":\"org.vehicoule.ytm\"")
+}
+
+test "ytm dispatch manifest at 1.2 returns ok" {
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.2\",\"method\":\"manifest\",\"params\":{}}")
+    assert out.contains("\"contractVersion\":\"1.2\"")
+    assert out.contains("\"ok\":true")
+    assert out.contains("\"id\":\"org.vehicoule.ytm\"")
+}
+
+// ---- Version negotiation ---------------------------------------------------------------
+
+test "ytm dispatch rejects bad wire versions with unsupported_format in 1.0 envelope" {
+    let bad_versions = ["2.0", "1.00", "1", "1.3", "0.9", "1.-1", "01.0"]
+    for v in bad_versions {
+        let out = ytm_test_invoke("{\"contractVersion\":\"${v}\",\"method\":\"manifest\",\"params\":{}}")
+        assert out.contains("\"contractVersion\":\"1.0\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+    }
+}
+
+test "ytm dispatch rejects malformed invoke JSON" {
+    let out = ytm_test_invoke("not json at all")
+    assert out.contains("\"ok\":false")
+    assert out.contains("\"unsupported_format\"")
+    let out2 = ytm_test_invoke("{\"contractVersion\":\"1.0\",\"method\":\"manifest\"}")
+    assert out2.contains("\"ok\":false")
+    let out3 = ytm_test_invoke("{\"contractVersion\":\"1.0\",\"method\":\"manifest\",\"params\":42}")
+    assert out3.contains("\"ok\":false")
+}
+
+test "ytm dispatch unknown method returns unsupported_format at negotiated version" {
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.0\",\"method\":\"noSuchMethod\",\"params\":{}}")
+    assert out.contains("\"contractVersion\":\"1.0\"")
+    assert out.contains("\"ok\":false")
+    assert out.contains("\"unsupported_format\"")
+    assert out.contains("not supported by org.vehicoule.ytm")
+
+    let out12 = ytm_test_invoke("{\"contractVersion\":\"1.2\",\"method\":\"noSuchMethod\",\"params\":{}}")
+    assert out12.contains("\"contractVersion\":\"1.2\"")
+    assert out12.contains("\"ok\":false")
+    assert out12.contains("\"unsupported_format\"")
+}
+
+// ---- Version gating: 1.1+ catalog methods ----------------------------------------------------------
+
+test "ytm dispatch catalog methods rejected at 1.0 with unsupported_format and zero network" {
+    let methods = ["catalogHome", "catalogAlbum", "catalogArtist", "catalogPlaylist"]
+    for m in methods {
+        let calls = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"1.0\",\"method\":\"${m}\",\"params\":{}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                ytm_test_no_net_fetch(req)
+            },
+        )
+        assert calls.len() == 0
+        assert out.contains("\"contractVersion\":\"1.0\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+        assert out.contains("requires contractVersion 1.1 or newer")
+    }
+}
+
+test "ytm dispatch catalog methods accepted at 1.1 (pre-network validation errors)" {
+    // Empty params should fail input validation (not version gating), proving
+    // the 1.1 gate opened. We assert the error is NOT the version-gate message.
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.1\",\"method\":\"catalogHome\",\"params\":{\"universe\":\"books\"}}")
+    assert out.contains("\"contractVersion\":\"1.1\"")
+    assert out.contains("\"ok\":false")
+    assert !out.contains("requires contractVersion 1.1 or newer")
+}
+
+// ---- Version gating: 1.2+ explore methods ----------------------------------------------------------
+
+test "ytm dispatch explore methods rejected at 1.0 with unsupported_format and zero network" {
+    let methods = ["catalogExplore", "catalogMoodsGenres", "catalogCategory"]
+    for m in methods {
+        let calls = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"1.0\",\"method\":\"${m}\",\"params\":{}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                ytm_test_no_net_fetch(req)
+            },
+        )
+        assert calls.len() == 0
+        assert out.contains("\"contractVersion\":\"1.0\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+        assert out.contains("requires contractVersion 1.2 or newer")
+    }
+}
+
+test "ytm dispatch explore methods rejected at 1.1 with unsupported_format and zero network" {
+    let methods = ["catalogExplore", "catalogMoodsGenres", "catalogCategory"]
+    for m in methods {
+        let calls = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"1.1\",\"method\":\"${m}\",\"params\":{}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                ytm_test_no_net_fetch(req)
+            },
+        )
+        assert calls.len() == 0
+        assert out.contains("\"contractVersion\":\"1.1\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+        assert out.contains("requires contractVersion 1.2 or newer")
+    }
+}
+
+test "ytm dispatch explore methods accepted at 1.2 (pre-network validation errors)" {
+    // catalogCategory without params should fail input validation (not version
+    // gating), proving the 1.2 gate opened.
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.2\",\"method\":\"catalogCategory\",\"params\":{}}")
+    assert out.contains("\"contractVersion\":\"1.2\"")
+    assert out.contains("\"ok\":false")
+    assert !out.contains("requires contractVersion 1.2 or newer")
+}
+
+// ---- 1.0+ operations dispatch at all wire versions ---------------------------------------------
+
+test "ytm dispatch warmUp works at 1.0, 1.1, and 1.2" {
+    for v in ["1.0", "1.1", "1.2"] {
+        let calls = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"${v}\",\"method\":\"warmUp\",\"params\":{}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_sw_js_body(YTM_TEST_VD1))
+            },
+        )
+        assert calls.len() == 1
+        assert calls[0] == "GET https://www.youtube.com/sw.js_data"
+        assert out.contains("\"contractVersion\":\"${v}\"")
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"warmed\":true")
+        // The visitor state was updated in place (R2 persist).
+        assert visitor.visitor_data == .Some(YTM_TEST_VD1)
+    }
+}
+
+test "ytm dispatch search input validation fires at all wire versions" {
+    for v in ["1.0", "1.1", "1.2"] {
+        let out = ytm_test_invoke("{\"contractVersion\":\"${v}\",\"method\":\"search\",\"params\":{\"query\":\"\"}}")
+        assert out.contains("\"contractVersion\":\"${v}\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+    }
+}
+
+test "ytm dispatch resolve input validation fires at all wire versions" {
+    for v in ["1.0", "1.1", "1.2"] {
+        let out = ytm_test_invoke("{\"contractVersion\":\"${v}\",\"method\":\"resolve\",\"params\":{\"providerId\":\"not_a_vid\"}}")
+        assert out.contains("\"contractVersion\":\"${v}\"")
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"unsupported_format\"")
+    }
+}
+
+// ---- Version gating: search kind at wire <1.2 (EXPLORE-1.2.md §1.3) --------------------------------
+
+test "ytm dispatch search non-track kinds rejected at 1.0 and 1.1 with zero network" {
+    // The 1.1 kind set is "track" only; every other present kind — including
+    // the wire-1.2 kinds and plural forms — is refused before any network call.
+    let kinds = ["all", "video", "album", "artist", "playlist", "tracks", "videos"]
+    for v in ["1.0", "1.1"] {
+        for k in kinds {
+            let calls = Vec.new<str>()
+            let visitor = VisitorState { visitor_data: .None }
+            let out = invoke_bytes_with(
+                std.bytes.of_str("{\"contractVersion\":\"${v}\",\"method\":\"search\",\"params\":{\"query\":\"x\",\"kind\":\"${k}\"}}").view_of(),
+                mut visitor,
+                { req =>
+                    calls.push("${req.method} ${req.url}")
+                    ytm_test_no_net_fetch(req)
+                },
+            )
+            assert calls.len() == 0
+            assert out.contains("\"contractVersion\":\"${v}\"")
+            assert out.contains("\"ok\":false")
+            assert out.contains("\"unsupported_format\"")
+            assert out.contains("requires contractVersion 1.2 or newer")
+        }
+    }
+}
+
+test "ytm dispatch search unknown kind rejected at 1.0 with zero network" {
+    // "book" is not a valid kind at any wire version; below 1.2 the gate
+    // refuses it pre-network like any other non-track kind.
+    let calls = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.0\",\"method\":\"search\",\"params\":{\"query\":\"x\",\"kind\":\"book\"}}").view_of(),
+        mut visitor,
+        { req =>
+            calls.push("${req.method} ${req.url}")
+            ytm_test_no_net_fetch(req)
+        },
+    )
+    assert calls.len() == 0
+    assert out.contains("\"ok\":false")
+    assert out.contains("\"unsupported_format\"")
+}
+
+test "ytm dispatch search track kind allowed at 1.0, 1.1 and 1.2" {
+    let body = ytm_test_search_track_body()
+    for v in ["1.0", "1.1", "1.2"] {
+        let calls = Vec.new<str>()
+        let bodies = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"${v}\",\"method\":\"search\",\"params\":{\"query\":\"Queen\",\"kind\":\"track\"}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                bodies.push(ytm_test_body_of(req))
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", body)
+            },
+        )
+        assert calls.len() == 1
+        assert calls[0] == "POST https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+        assert bodies[0].contains(SONG_SEARCH_PARAMS)
+        assert out.contains("\"contractVersion\":\"${v}\"")
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"kind\":\"track\"")
+        // Key-name-agnostic ID assertion: the wire key for the item id
+        // (id vs providerId) is pinned by wire_id_tests.blood, not here.
+        assert out.contains("BSTsnWoslP4")
+    }
+}
+
+test "ytm dispatch search omitted kind defaults to track at 1.0 and 1.1" {
+    // Below 1.2 an omitted kind is the track-filtered default (the
+    // unfiltered default is wire 1.2+ only), so the request carries the
+    // Songs filter token instead of omitting params entirely.
+    let body = ytm_test_search_track_body()
+    for v in ["1.0", "1.1"] {
+        let calls = Vec.new<str>()
+        let bodies = Vec.new<str>()
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"${v}\",\"method\":\"search\",\"params\":{\"query\":\"Queen\"}}").view_of(),
+            mut visitor,
+            { req =>
+                calls.push("${req.method} ${req.url}")
+                bodies.push(ytm_test_body_of(req))
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", body)
+            },
+        )
+        assert calls.len() == 1
+        assert bodies[0].contains(SONG_SEARCH_PARAMS)
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"kind\":\"track\"")
+    }
+}
+
+test "ytm dispatch search empty params object at 1.0 fails query validation after kind injection" {
+    // Proves the omitted-kind injection produced valid JSON for the {}
+    // edge case: the error is the missing-query validation, not a malformed
+    // params payload and not the version gate.
+    let out = ytm_test_invoke("{\"contractVersion\":\"1.0\",\"method\":\"search\",\"params\":{}}")
+    assert out.contains("\"ok\":false")
+    assert out.contains("\"unsupported_format\"")
+    assert out.contains("search requires a query")
+    assert !out.contains("requires contractVersion 1.2 or newer")
+}
+
+test "ytm dispatch search kind gate does not apply at 1.2" {
+    let body = ytm_test_search_track_body()
+
+    // kind "all" at 1.2 stays unfiltered: the request omits params entirely.
+    let all_calls = Vec.new<str>()
+    let all_bodies = Vec.new<str>()
+    let visitor = VisitorState { visitor_data: .None }
+    let all_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.2\",\"method\":\"search\",\"params\":{\"query\":\"Queen\",\"kind\":\"all\"}}").view_of(),
+        mut visitor,
+        { req =>
+            all_calls.push("${req.method} ${req.url}")
+            all_bodies.push(ytm_test_body_of(req))
+            ytm_test_res(200, "{\"content-type\":\"application/json\"}", body)
+        },
+    )
+    assert all_calls.len() == 1
+    assert !all_bodies[0].contains("\"params\"")
+    assert all_out.contains("\"ok\":true")
+
+    // kind "video" at 1.2 reaches the network with the Videos filter token.
+    let video_calls = Vec.new<str>()
+    let video_bodies = Vec.new<str>()
+    let visitor2 = VisitorState { visitor_data: .None }
+    let video_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.2\",\"method\":\"search\",\"params\":{\"query\":\"Queen\",\"kind\":\"video\"}}").view_of(),
+        mut visitor2,
+        { req =>
+            video_calls.push("${req.method} ${req.url}")
+            video_bodies.push(ytm_test_body_of(req))
+            ytm_test_res(200, "{\"content-type\":\"application/json\"}", body)
+        },
+    )
+    assert video_calls.len() == 1
+    assert video_bodies[0].contains(VIDEO_SEARCH_PARAMS)
+    assert video_out.contains("\"ok\":true")
+
+    // An omitted kind at 1.2 also stays unfiltered (no params token).
+    let none_calls = Vec.new<str>()
+    let none_bodies = Vec.new<str>()
+    let visitor3 = VisitorState { visitor_data: .None }
+    let none_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.2\",\"method\":\"search\",\"params\":{\"query\":\"Queen\"}}").view_of(),
+        mut visitor3,
+        { req =>
+            none_calls.push("${req.method} ${req.url}")
+            none_bodies.push(ytm_test_body_of(req))
+            ytm_test_res(200, "{\"content-type\":\"application/json\"}", body)
+        },
+    )
+    assert none_calls.len() == 1
+    assert !none_bodies[0].contains("\"params\"")
+    assert none_out.contains("\"ok\":true")
+}
+
+test "ytm dispatch search at 1.0 and 1.1 emits no wire-1.2-only item fields" {
+    // With the kind gated to "track", the wire-1.2-only SearchItem fields
+    // (subtitle, year, itemCount, browseId — populated solely for non-track
+    // kinds) cannot appear in 1.0/1.1 responses, while the 1.1 fields
+    // (album, durationMs) are still emitted. No response payload rewriting.
+    let body = ytm_test_search_track_body()
+    for v in ["1.0", "1.1"] {
+        let visitor = VisitorState { visitor_data: .None }
+        let out = invoke_bytes_with(
+            std.bytes.of_str("{\"contractVersion\":\"${v}\",\"method\":\"search\",\"params\":{\"query\":\"Queen\",\"kind\":\"track\"}}").view_of(),
+            mut visitor,
+            { _req => ytm_test_res(200, "{\"content-type\":\"application/json\"}", body) },
+        )
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"album\":\"A Night At The Opera\"")
+        assert out.contains("\"durationMs\":355000")
+        assert !out.contains("\"subtitle\"")
+        assert !out.contains("\"year\"")
+        assert !out.contains("\"itemCount\"")
+        assert !out.contains("\"browseId\"")
+    }
+}
+
+// ---- Persistent VisitorState across warmUp → resolve (R2 dispatcher flow) ---------------------------
+
+test "ytm dispatch persistent VisitorState across warmUp then resolve (R2 refresh flow)" {
+    // Simulates the ytm-resolve-login-required-refresh.json conformance spec at
+    // the dispatcher level: warmUp caches VD1, resolve uses the cached VD1,
+    // gets LOGIN_REQUIRED, refreshes exactly once to VD2, retries with VD2.
+    // The updated visitor state must be visible to the caller after each
+    // invoke_bytes_with call (this is what the production invoke() persists
+    // to the C static between calls on the same wasm instance).
+
+    let visitor = VisitorState { visitor_data: .None }
+
+    // --- Call 1: warmUp caches VD1 ---
+    let warm_calls = Vec.new<str>()
+    let warm_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.1\",\"method\":\"warmUp\",\"params\":{}}").view_of(),
+        mut visitor,
+        { req =>
+            warm_calls.push("${req.method} ${req.url}")
+            ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_sw_js_body(YTM_TEST_VD1))
+        },
+    )
+    assert warm_calls.len() == 1
+    assert warm_out.contains("\"ok\":true")
+    assert warm_out.contains("\"cached\":false")
+    assert visitor.visitor_data == .Some(YTM_TEST_VD1)
+
+    // --- Call 2: warmUp again — already cached, zero network ---
+    let warm2_calls = Vec.new<str>()
+    let warm2_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.1\",\"method\":\"warmUp\",\"params\":{}}").view_of(),
+        mut visitor,
+        { req =>
+            warm2_calls.push("${req.method} ${req.url}")
+            ytm_test_no_net_fetch(req)
+        },
+    )
+    assert warm2_calls.len() == 0
+    assert warm2_out.contains("\"cached\":true")
+    assert visitor.visitor_data == .Some(YTM_TEST_VD1)
+
+    // --- Call 3: resolve with cached VD1 → LOGIN_REQUIRED → refresh VD2 → retry OK ---
+    let resolve_calls = Vec.new<str>()
+    let resolve_bodies = Vec.new<str>()
+    let resolve_out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.1\",\"method\":\"resolve\",\"params\":{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":\"VISIONOS\"}}").view_of(),
+        mut visitor,
+        { req =>
+            resolve_calls.push("${req.method} ${req.url}")
+            let body = ytm_test_body_of(req)
+            let is_vd2 = body.contains(YTM_TEST_VD2)
+            resolve_bodies.push(body)
+            if req.url == SW_JS_DATA_URL {
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_sw_js_body(YTM_TEST_VD2))
+            } else if is_vd2 {
+                // Retry with refreshed VD2 → OK
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_player_ok_body())
+            } else {
+                // First player call with cached VD1 → LOGIN_REQUIRED
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_player_login_required_body())
+            }
+        },
+    )
+    // Exactly 3 HTTP calls: player(VD1) → sw.js_data(VD2) → player(VD2)
+    assert resolve_calls.len() == 3
+    assert resolve_calls[0] == "POST https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    assert resolve_calls[1] == "GET https://www.youtube.com/sw.js_data"
+    assert resolve_calls[2] == "POST https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    // First player call carried VD1, retry carried VD2
+    assert resolve_bodies[0].contains(YTM_TEST_VD1)
+    assert resolve_bodies[2].contains(YTM_TEST_VD2)
+    assert resolve_out.contains("\"ok\":true")
+    assert resolve_out.contains("\"providerId\":\"BSTsnWoslP4\"")
+    // The refreshed VD2 is now the cached visitor state.
+    assert visitor.visitor_data == .Some(YTM_TEST_VD2)
+}
+
+test "ytm dispatch resolve on fresh instance does NOT refresh on LOGIN_REQUIRED" {
+    // R2: a fresh (not-yet-cached) visitorData never triggers a refresh.
+    // First resolve: no cached VD → fetch VD1 → player(VD1) → LOGIN_REQUIRED.
+    // Since VD1 was fresh (not cached), no refresh; the error propagates.
+    let visitor = VisitorState { visitor_data: .None }
+    let calls = Vec.new<str>()
+    let out = invoke_bytes_with(
+        std.bytes.of_str("{\"contractVersion\":\"1.1\",\"method\":\"resolve\",\"params\":{\"providerId\":\"BSTsnWoslP4\",\"preferredClient\":\"VISIONOS\"}}").view_of(),
+        mut visitor,
+        { req =>
+            calls.push("${req.method} ${req.url}")
+            if req.url == SW_JS_DATA_URL {
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_sw_js_body(YTM_TEST_VD1))
+            } else {
+                ytm_test_res(200, "{\"content-type\":\"application/json\"}", ytm_test_player_login_required_body())
+            }
+        },
+    )
+    // Exactly 2 calls: sw.js_data (fresh VD1) + player (LOGIN_REQUIRED).
+    // No refresh because VD1 was not previously cached.
+    assert calls.len() == 2
+    assert out.contains("\"ok\":false")
+}

@@ -1,0 +1,1229 @@
+namespace vehicoule.plugins.ytm
+
+// Candidate search for the org.vehicoule.ytm Blood port (Wave 2D).
+//
+// Mirrors the Rust reference at vehicule-plugins/plugins/ytm/src/lib.rs
+// (`run_candidates_with`, `plan_fallback_searches`, `merge_candidates`,
+// `parse_search_response`, `parse_music_item`, plausibility checks).
+//
+// Strategy (strictly bounded by MAX_CANDIDATE_SEARCH_CALLS = 4 HTTP calls):
+//   1. Primary WEB_REMIX song search: "{artist} {title}" (hl=en, gl=US).
+//   2. Up to two fallback song searches (ISRC exact-phrase, relaxed
+//      title+artist without parentheticals, album query, locale variant).
+//   3. One reserved last call: video search (VIDEO_SEARCH_PARAMS) when
+//      durationMs > 0, or a web_recovery search as the last resort.
+//   4. verificationOnly inputs go straight to web recovery.
+//
+// Blood port notes vs the Rust reference:
+// - `TrackCandidate.edition_hints` is populated via the shared
+//   `extract_edition_hints` (common.blood); live / karaoke cues are detected
+//   from title/album text directly.
+// - Empty result with no upstream error maps to `no_match`.
+// - Locale inference is simplified to ISRC country + non-Latin script
+//   detection for the most common scripts.
+// - Private helpers are prefixed `cand_` to avoid namespace collisions with
+//   sibling Wave 2 modules (search.blood, catalog.blood, resolve.blood).
+
+// ---- Types ---------------------------------------------------------------------------
+
+/// Parsed `candidates` params (mirrors the Rust `CandidatesInput`).
+priv struct CandInput {
+    title: str
+    artists: Vec<str>
+    album: Option<str>
+    duration_ms: Option<u64>
+    isrc: Option<str>
+    limit: u64
+    verification_only: bool
+}
+
+/// Search kind: song shelf or video shelf.
+@derive(Copy)
+priv enum CandSearchKind {
+    Songs
+    Videos
+}
+
+/// One planned search: query + locale.
+priv struct CandSearchSpec {
+    query: str
+    hl: str
+    gl: str
+}
+
+/// Precomputed normalized forms of the candidate request.
+priv struct CandNormalizedTarget {
+    title_norm: str
+    title_base_norm: str
+    title_base_tokens: Vec<str>
+    primary_artist_norm: str
+    primary_artist_tokens: Vec<str>
+    karaoke_or_cover: bool
+    duration_ms: Option<u64>
+    target_is_live: bool
+}
+
+// ---- Input parsing ----------------------------------------------------------------------
+
+/// Parses the artists array from the input cursor.
+priv fn cand_parse_artists_array(cursor: std.json.Cursor) -> Result<Vec<str>, vehicoule.sdk.contract.PluginError> {
+    let artists = Vec.new<str>()
+    let .Some(aa) = obj_field(cursor, "artists") else { return .Ok(artists) }
+    let scanning = true
+    while scanning {
+        let next = aa.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(vehicoule.sdk.contract.PluginError.unsupported("Invalid invoke request JSON"))
+        }
+        if next is .Some(elem) {
+            let s = elem.as_str() catch { std.json.Bad { .. } => continue }
+            let trimmed = s.trim()
+            if !trimmed.is_empty() && trimmed.len() <= MAX_TEXT_BYTES && artists.len() < MAX_ARTISTS {
+                artists.push(trimmed.clone())
+            }
+        } else {
+            scanning = false
+        }
+    }
+    .Ok(artists)
+}
+
+/// Parses the `candidates` input JSON into a `CandInput`.
+priv fn cand_parse_candidates_input(input_json: str) -> Result<CandInput, vehicoule.sdk.contract.PluginError> {
+    let bytes = std.bytes.of_str(input_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+
+    let .Some(title_raw) = str_field(cursor, "title") else {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("candidates requires non-empty title and at least one artist"))
+    }
+    let title = title_raw.trim()
+    if title.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("candidates requires non-empty title and at least one artist"))
+    }
+    if title.len() > MAX_TEXT_BYTES {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("title exceeds $MAX_TEXT_BYTES bytes"))
+    }
+
+    let artists = cand_parse_artists_array(cursor)?
+    if artists.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("candidates requires non-empty title and at least one artist"))
+    }
+
+    let album = str_field(cursor, "album")
+    let duration_ms = u64_field(cursor, "durationMs")
+    let isrc = str_field(cursor, "isrc")
+
+    let limit: u64 = 10
+    let limit_opt = u64_field(cursor, "limit")
+    match limit_opt {
+        .Some(l) => { limit = l }
+        .None => {},
+    }
+    if limit < 1 || limit > vehicoule.sdk.contract.MAX_LIMIT {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("limit must be between 1 and 50"))
+    }
+
+    let verification_only: bool = false
+    let vo_opt = obj_field(cursor, "verificationOnly")
+    match vo_opt {
+        .Some(vo) => {
+            let b = vo.as_bool() catch { std.json.Bad { .. } => false }
+            verification_only = b
+        }
+        .None => {},
+    }
+
+    .Ok(CandInput {
+        title: title.clone(),
+        artists: artists,
+        album: album,
+        duration_ms: duration_ms,
+        isrc: isrc,
+        limit: limit,
+        verification_only: verification_only,
+    })
+}
+
+// ---- Normalization ------------------------------------------------------------------------
+
+priv fn cand_fold_char(c: u32) -> Option<u32> {
+    if c == 0x0640 || (c >= 0x064B && c <= 0x065F) || c == 0x0670 { return .None }
+    if (c >= 0xC0 && c <= 0xC5) || (c >= 0xE0 && c <= 0xE5) { return .Some(0x61) }
+    if c == 0xC7 || c == 0xE7 { return .Some(0x63) }
+    if (c >= 0xC8 && c <= 0xCB) || (c >= 0xE8 && c <= 0xEB) { return .Some(0x65) }
+    if (c >= 0xCC && c <= 0xCF) || (c >= 0xEC && c <= 0xEF) { return .Some(0x69) }
+    if c == 0xD1 || c == 0xF1 { return .Some(0x6E) }
+    if (c >= 0xD2 && c <= 0xD6) || c == 0xD8 || (c >= 0xF2 && c <= 0xF6) || c == 0xF8 { return .Some(0x6F) }
+    if (c >= 0xD9 && c <= 0xDC) || (c >= 0xF9 && c <= 0xFC) { return .Some(0x75) }
+    if c == 0xDD || c == 0xFD || c == 0xFF { return .Some(0x79) }
+    if c == 0x0623 || c == 0x0625 || c == 0x0622 || c == 0x0671 { return .Some(0x0627) }
+    if c == 0x0629 { return .Some(0x0647) }
+    if c == 0x0649 { return .Some(0x064A) }
+    .Some(c)
+}
+
+priv fn cand_to_lower_scalar(c: u32) -> u32 {
+    if c >= 0x41 && c <= 0x5A { return c + 0x20 }
+    if c >= 0xC0 && c <= 0xD6 { return c + 0x20 }
+    if c >= 0xD8 && c <= 0xDE { return c + 0x20 }
+    c
+}
+
+priv fn cand_is_alnum_scalar(c: u32) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c >= 0x80
+}
+
+priv fn cand_normalize_simple(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let prev_space = true
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        let folded = cand_fold_char(d.c)
+        match folded {
+            .Some(fc) => {
+                let lc = cand_to_lower_scalar(fc)
+                if cand_is_alnum_scalar(lc) {
+                    out.push(std.text.from_scalar(lc))
+                    prev_space = false
+                } else if !prev_space {
+                    out.push(" ")
+                    prev_space = true
+                }
+            }
+            .None => {},
+        }
+    }
+    out.trim()
+}
+
+priv fn cand_strip_parentheticals(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let depth_paren: u64 = 0
+    let depth_bracket: u64 = 0
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        let c = d.c
+        if c == 0x28 || c == 0xFF08 {
+            depth_paren += 1
+        } else if c == 0x29 || c == 0xFF09 {
+            if depth_paren > 0 { depth_paren -= 1 }
+        } else if c == 0x5B || c == 0x3010 {
+            depth_bracket += 1
+        } else if c == 0x5D || c == 0x3011 {
+            if depth_bracket > 0 { depth_bracket -= 1 }
+        } else if depth_paren == 0 && depth_bracket == 0 {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() { return s.trim() }
+    trimmed
+}
+
+priv fn cand_tokens_of(norm: str) -> Vec<str> {
+    let all = norm.split(" ")
+    let long = Vec.new<str>()
+    for t in all {
+        let trimmed = t.trim()
+        if trimmed.len() >= 2 { long.push(trimmed.clone()) }
+    }
+    if !long.is_empty() { return long }
+    let fallback = Vec.new<str>()
+    for t in all {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() { fallback.push(trimmed.clone()) }
+    }
+    fallback
+}
+
+priv fn cand_is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn cand_contains_ascii_word(haystack_lower: str, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    let start: u64 = 0
+    let hlen = haystack_lower.len()
+    let nlen = needle.len()
+    while start + nlen <= hlen {
+        let found = haystack_lower.find_from(needle, start) catch { NotFound { .. } => return false }
+        let before_ok = found == 0 || !cand_is_ascii_alnum_byte(haystack_lower.byte(found - 1))
+        let after_idx = found + nlen
+        let after_ok = after_idx >= hlen || !cand_is_ascii_alnum_byte(haystack_lower.byte(after_idx))
+        if before_ok && after_ok { return true }
+        start = found + 1
+    }
+    false
+}
+
+priv fn cand_has_live_cue(text: str) -> bool {
+    let lower = vehicoule.sdk.text.ascii_lower(text)
+    cand_contains_ascii_word(lower, "live")
+        || lower.contains("en vivo")
+        || lower.contains("ao vivo")
+        || lower.contains("en directo")
+        || lower.contains("en direct")
+        || lower.contains("dal vivo")
+        || cand_contains_ascii_word(lower, "unplugged")
+}
+
+priv fn cand_is_karaoke_or_cover_text(text: str) -> bool {
+    let lower = vehicoule.sdk.text.ascii_lower(text)
+    lower.contains("karaoke")
+        || lower.contains("originally performed by")
+        || lower.contains("in the style of")
+        || lower.contains("tribute to")
+}
+
+priv fn cand_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0..end].trim().clone()
+}
+
+priv fn cand_ascii_upper(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push(std.text.from_scalar((b - 32).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn cand_normalize_isrc(raw: Option<str>) -> Option<str> {
+    let .Some(r) = raw else { return .None }
+    let s = r.trim()
+    if s.len() != 12 { return .None }
+    let upper = cand_ascii_upper(s)
+    let b = std.bytes.of_str(upper)
+    for i in 0..2 {
+        let c = b[i]
+        if c < 'A' || c > 'Z' { return .None }
+    }
+    for i in 2..5 {
+        let c = b[i]
+        if !cand_is_ascii_alnum_byte(c) { return .None }
+    }
+    for i in 5..12 {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+    }
+    .Some(upper)
+}
+
+// ---- Regional locale inference -------------------------------------------------------------
+
+priv fn cand_infer_regional_locale(input: CandInput) -> Option<(str, str)> {
+    let isrc = cand_normalize_isrc(input.isrc)
+    let isrc_cc: Option<str> = .None
+    match isrc {
+        .Some(v) => { isrc_cc = .Some(v[0..2].clone()) }
+        .None => {},
+    }
+
+    let has_kana = false
+    let has_han = false
+    let has_hangul = false
+    let has_arabic = false
+    let has_cyrillic = false
+
+    let ti: u64 = 0
+    let tlen = input.title.len()
+    while ti < tlen {
+        let d = std.text.decode_char(input.title, ti)
+        ti += d.len
+        let c = d.c
+        if c >= 0x3040 && c <= 0x30FF { has_kana = true }
+        if (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) { has_han = true }
+        if (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F) || (c >= 0xAC00 && c <= 0xD7AF) { has_hangul = true }
+        if c >= 0x0600 && c <= 0x06FF { has_arabic = true }
+        if c >= 0x0400 && c <= 0x04FF { has_cyrillic = true }
+    }
+    for a in input.artists {
+        let ai: u64 = 0
+        let alen = a.len()
+        while ai < alen {
+            let d = std.text.decode_char(a, ai)
+            ai += d.len
+            let c = d.c
+            if c >= 0x3040 && c <= 0x30FF { has_kana = true }
+            if (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) { has_han = true }
+            if (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F) || (c >= 0xAC00 && c <= 0xD7AF) { has_hangul = true }
+            if c >= 0x0600 && c <= 0x06FF { has_arabic = true }
+            if c >= 0x0400 && c <= 0x04FF { has_cyrillic = true }
+        }
+    }
+
+    if has_kana { return .Some(("ja", "JP")) }
+    if has_hangul { return .Some(("ko", "KR")) }
+    if has_han {
+        match isrc_cc {
+            .Some(cc) => {
+                if cc == "TW" { return .Some(("zh-TW", "TW")) }
+                if cc == "HK" { return .Some(("zh-HK", "HK")) }
+                if cc == "CN" { return .Some(("zh-CN", "HK")) }
+            }
+            .None => {},
+        }
+        return .Some(("ja", "JP"))
+    }
+    if has_arabic { return .Some(("ar", "EG")) }
+    if has_cyrillic {
+        match isrc_cc {
+            .Some(cc) => { if cc == "UA" { return .Some(("uk", "UA")) } }
+            .None => {},
+        }
+        return .Some(("ru", "RU"))
+    }
+
+    match isrc_cc {
+        .Some(cc) => {
+            if cc == "JP" { return .Some(("ja", "JP")) }
+            if cc == "KR" { return .Some(("ko", "KR")) }
+            if cc == "FR" { return .Some(("fr", "FR")) }
+            if cc == "DE" { return .Some(("de", "DE")) }
+            if cc == "BR" { return .Some(("pt", "BR")) }
+            if cc == "ES" { return .Some(("es", "ES")) }
+            if cc == "MX" { return .Some(("es", "MX")) }
+            if cc == "AR" { return .Some(("es", "AR")) }
+            if cc == "IT" { return .Some(("it", "IT")) }
+            if cc == "EG" { return .Some(("ar", "EG")) }
+            if cc == "TR" { return .Some(("tr", "TR")) }
+            if cc == "PL" { return .Some(("pl", "PL")) }
+            if cc == "NL" { return .Some(("nl", "NL")) }
+            if cc == "SE" { return .Some(("sv", "SE")) }
+            if cc == "IN" { return .Some(("hi", "IN")) }
+            if cc == "GB" || cc == "UK" { return .Some(("en", "GB")) }
+        }
+        .None => {},
+    }
+    .None
+}
+
+// ---- Normalized target -----------------------------------------------------------------------
+
+priv fn cand_make_normalized_target(input: CandInput) -> CandNormalizedTarget {
+    let title_norm = cand_normalize_simple(input.title)
+    let title_base_norm = cand_normalize_simple(cand_strip_parentheticals(input.title))
+    let title_base_tokens = cand_tokens_of(title_base_norm)
+    let primary_artist_norm = cand_normalize_simple(input.artists[0])
+    let primary_artist_tokens = cand_tokens_of(primary_artist_norm)
+    let karaoke = cand_is_karaoke_or_cover_text(input.title)
+    let duration_ms: Option<u64> = .None
+    match input.duration_ms {
+        .Some(d) => { if d > 0 { duration_ms = .Some(d) } }
+        .None => {},
+    }
+    let target_is_live = cand_has_live_cue(input.title)
+    let album_live = false
+    match input.album {
+        .Some(alb) => { album_live = cand_has_live_cue(alb) }
+        .None => {},
+    }
+    CandNormalizedTarget {
+        title_norm: title_norm,
+        title_base_norm: title_base_norm,
+        title_base_tokens: title_base_tokens,
+        primary_artist_norm: primary_artist_norm,
+        primary_artist_tokens: primary_artist_tokens,
+        karaoke_or_cover: karaoke,
+        duration_ms: duration_ms,
+        target_is_live: target_is_live || album_live,
+    }
+}
+
+// ---- Plausibility ------------------------------------------------------------------------------
+
+priv fn cand_title_plausible_target(target: CandNormalizedTarget, cand_title: str) -> bool {
+    let t_norm = target.title_base_norm
+    let c_norm = cand_normalize_simple(cand_title)
+    if t_norm.is_empty() || c_norm.is_empty() { return false }
+    if t_norm == c_norm { return true }
+    if t_norm.len() >= 3 && c_norm.contains(t_norm) { return true }
+    if c_norm.len() >= 4 && t_norm.contains(c_norm) { return true }
+
+    if target.title_base_tokens.is_empty() { return false }
+    let c_tokens = cand_tokens_of(c_norm)
+    let hits: u64 = 0
+    for tt in target.title_base_tokens {
+        for ct in c_tokens {
+            if ct == tt || (tt.len() >= 4 && ct.contains(tt)) {
+                hits += 1
+                break
+            }
+        }
+    }
+    hits * 2 >= target.title_base_tokens.len()
+}
+
+priv fn cand_artist_norm_matches_haystack(a_norm: str, a_tokens: Vec<str>, haystack_norm: str, h_tokens: Vec<str>) -> bool {
+    if a_norm.is_empty() { return false }
+    if haystack_norm.contains(a_norm) { return true }
+    if a_tokens.is_empty() { return false }
+    let hits: u64 = 0
+    for at in a_tokens {
+        for ht in h_tokens {
+            if ht == at || (at.len() >= 4 && ht.contains(at)) {
+                hits += 1
+                break
+            }
+        }
+    }
+    hits * 2 >= a_tokens.len()
+}
+
+priv fn cand_is_candidate_plausible(target: CandNormalizedTarget, cand: TrackCandidate) -> bool {
+    match target.duration_ms {
+        .Some(t) => {
+            match cand.duration_ms {
+                .Some(c) => {
+                    if c > 0 {
+                        let diff = if t > c { t - c } else { c - t }
+                        if diff > 15_000 { return false }
+                    }
+                }
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+
+    if !target.karaoke_or_cover && cand_is_karaoke_or_cover_text(cand.title) { return false }
+
+    if !cand_title_plausible_target(target, cand.title) { return false }
+
+    let haystack = std.text.with_capacity(256)
+    for a in cand.artists {
+        haystack.push(a)
+        haystack.push(" ")
+    }
+    haystack.push(cand.title)
+    let haystack_norm = cand_normalize_simple(haystack)
+    let h_tokens = cand_tokens_of(haystack_norm)
+
+    if !cand_artist_norm_matches_haystack(target.primary_artist_norm, target.primary_artist_tokens, haystack_norm, h_tokens) {
+        return false
+    }
+
+    true
+}
+
+priv fn cand_has_plausible_candidate(target: CandNormalizedTarget, candidates: Vec<TrackCandidate>) -> bool {
+    for c in candidates {
+        if cand_is_candidate_plausible(target, c) { return true }
+    }
+    false
+}
+
+// ---- Innertube search -------------------------------------------------------------------------
+
+priv fn cand_innertube_search(query: str, limit: u64, hl: str, gl: str, kind: CandSearchKind, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<Vec<TrackCandidate>, vehicoule.sdk.contract.PluginError> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("Search query must not be empty"))
+    }
+    if trimmed.len() > MAX_QUERY_BYTES {
+        return .Err(vehicoule.sdk.contract.PluginError.unsupported("query exceeds $MAX_QUERY_BYTES bytes"))
+    }
+
+    let params = if kind is .Songs { SONG_SEARCH_PARAMS } else { VIDEO_SEARCH_PARAMS }
+    let context = web_remix_context(visitor, hl, gl)
+    let body_json = "{\"context\":{\"client\":$context},\"query\":\"${json_escape(trimmed)}\",\"params\":\"$params\"}"
+
+    let headers_json = "{\"Content-Type\":\"application/json\",\"Origin\":\"$MUSIC_ORIGIN\",\"X-Youtube-Client-Name\":\"$WEB_REMIX_CLIENT_ID\",\"X-Youtube-Client-Version\":\"$WEB_REMIX_VERSION\",\"X-Goog-FieldMask\":\"$SEARCH_FIELD_MASK\",\"User-Agent\":\"$SAFARI_UA\"}"
+
+    let req = HttpReq {
+        url: SEARCH_URL,
+        method: "POST",
+        headers_json: headers_json,
+        body: std.bytes.of_str(body_json),
+    }
+
+    let res = fetch(req)
+
+    if res.status < 200 || res.status >= 300 {
+        return .Err(map_ytm_http_error(res.status, res.headers_json, "", now_epoch_secs))
+    }
+
+    cand_parse_search_response(res.body.view_of(), limit, kind)
+}
+
+// ---- Search response parsing -------------------------------------------------------------------
+
+/// Parses the contents of one musicShelfRenderer, pushing candidates into `out`.
+priv fn cand_parse_shelf_contents(sh: std.json.Cursor, limit: u64, kind: CandSearchKind, mut out: Vec<TrackCandidate>) -> Result<(), vehicoule.sdk.contract.PluginError> {
+    let .Some(items_arr) = obj_field(sh, "contents") else { return .Ok(()) }
+    let item_scanning = true
+    while item_scanning && out.len() < limit {
+        let next_item = items_arr.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(
+                vehicoule.sdk.contract.PluginError.transient("Search response decode failed")
+                    .with_provider_code("SEARCH_DECODE")
+            )
+        }
+        if next_item is .Some(item) {
+            let renderer = obj_field(item, "musicResponsiveListItemRenderer")
+            match renderer {
+                .Some(r) => {
+                    let cand = cand_parse_music_item(r, kind)
+                    match cand {
+                        .Some(c) => { out.push(c) }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        } else {
+            item_scanning = false
+        }
+    }
+    .Ok(())
+}
+
+/// Parses the sections of one tab, pushing candidates into `out`.
+priv fn cand_parse_tab_sections(slr: std.json.Cursor, limit: u64, kind: CandSearchKind, mut out: Vec<TrackCandidate>) -> Result<(), vehicoule.sdk.contract.PluginError> {
+    let .Some(sections) = obj_field(slr, "contents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                .with_provider_code("SEARCH_MALFORMED")
+        )
+    }
+    let section_scanning = true
+    while section_scanning && out.len() < limit {
+        let next_section = sections.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(
+                vehicoule.sdk.contract.PluginError.transient("Search response decode failed")
+                    .with_provider_code("SEARCH_DECODE")
+            )
+        }
+        if next_section is .Some(section) {
+            let shelf = obj_field(section, "musicShelfRenderer")
+            match shelf {
+                .Some(sh) => {
+                    cand_parse_shelf_contents(sh, limit, kind, mut out)?
+                }
+                .None => {},
+            }
+        } else {
+            section_scanning = false
+        }
+    }
+    .Ok(())
+}
+
+priv fn cand_parse_search_response(body: [u8], limit: u64, kind: CandSearchKind) -> Result<Vec<TrackCandidate>, vehicoule.sdk.contract.PluginError> {
+    if body.len() > MAX_SEARCH_RESPONSE_BYTES {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response too large")
+                .with_provider_code("SEARCH_TOO_LARGE")
+        )
+    }
+
+    let root = std.json.Cursor.new(body)
+
+    let .Some(contents) = obj_field(root, "contents") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                .with_provider_code("SEARCH_MALFORMED")
+        )
+    }
+    let .Some(tabbed) = obj_field(contents, "tabbedSearchResultsRenderer") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                .with_provider_code("SEARCH_MALFORMED")
+        )
+    }
+    let .Some(tabs) = obj_field(tabbed, "tabs") else {
+        return .Err(
+            vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                .with_provider_code("SEARCH_MALFORMED")
+        )
+    }
+
+    let out = Vec.new<TrackCandidate>()
+    let tab_scanning = true
+    while tab_scanning && out.len() < limit {
+        let next_tab = tabs.next_elem() catch { std.json.Bad { .. } =>
+            return .Err(
+                vehicoule.sdk.contract.PluginError.transient("Search response decode failed")
+                    .with_provider_code("SEARCH_DECODE")
+            )
+        }
+        if next_tab is .Some(tab) {
+            let .Some(tab_renderer) = obj_field(tab, "tabRenderer") else {
+                return .Err(
+                    vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                        .with_provider_code("SEARCH_MALFORMED")
+                )
+            }
+            let .Some(tab_content) = obj_field(tab_renderer, "content") else {
+                return .Err(
+                    vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                        .with_provider_code("SEARCH_MALFORMED")
+                )
+            }
+            let .Some(slr) = obj_field(tab_content, "sectionListRenderer") else {
+                return .Err(
+                    vehicoule.sdk.contract.PluginError.transient("Search response malformed")
+                        .with_provider_code("SEARCH_MALFORMED")
+                )
+            }
+            cand_parse_tab_sections(slr, limit, kind, mut out)?
+        } else {
+            tab_scanning = false
+        }
+    }
+    .Ok(out)
+}
+
+// ---- Music item parsing -------------------------------------------------------------------------
+
+priv fn cand_extract_music_video_type(run: std.json.Cursor) -> Option<str> {
+    let .Some(nav) = obj_field(run, "navigationEndpoint") else { return .None }
+    let .Some(watch) = obj_field(nav, "watchEndpoint") else { return .None }
+    let .Some(configs) = obj_field(watch, "watchEndpointMusicSupportedConfigs") else { return .None }
+    let .Some(config) = obj_field(configs, "watchEndpointMusicConfig") else { return .None }
+    str_field(config, "musicVideoType")
+}
+
+priv fn cand_extract_page_type(run: std.json.Cursor) -> Option<str> {
+    let .Some(nav) = obj_field(run, "navigationEndpoint") else { return .None }
+    let .Some(browse) = obj_field(nav, "browseEndpoint") else { return .None }
+    let .Some(configs) = obj_field(browse, "browseEndpointContextSupportedConfigs") else { return .None }
+    let .Some(config) = obj_field(configs, "browseEndpointContextMusicConfig") else { return .None }
+    str_field(config, "pageType")
+}
+
+priv fn cand_extract_artwork(item: std.json.Cursor) -> Option<str> {
+    let .Some(thumb) = obj_field(item, "thumbnail") else { return .None }
+    let .Some(mtr) = obj_field(thumb, "musicThumbnailRenderer") else { return .None }
+    let .Some(t) = obj_field(mtr, "thumbnail") else { return .None }
+    best_thumbnail(t)
+}
+
+/// Parses the second flexColumn's text runs into artists/album/duration.
+/// Takes the `text` cursor (not `runs`) and does the runs lookup internally.
+priv fn cand_parse_col1(c1t: std.json.Cursor, kind: CandSearchKind) -> (Vec<str>, Option<str>, Option<u64>) {
+    let artists = Vec.new<str>()
+    let album: Option<str> = .None
+    let duration_ms: Option<u64> = .None
+    let .Some(c1runs) = obj_field(c1t, "runs") else { return (artists, album, duration_ms) }
+    let run_scanning = true
+    while run_scanning {
+        let next_run = c1runs.next_elem() catch { std.json.Bad { .. } => break }
+        if next_run is .Some(run) {
+            let text_opt = str_field(run, "text")
+            match text_opt {
+                .Some(text_raw) => {
+                    let text = text_raw.trim()
+                    if !text.is_empty() && text.len() <= MAX_TEXT_BYTES
+                        && text != "•" && text != "&" && text != "," && text != "Song" {
+                        if text == "Video" {
+                            // is_video tracked via music_video_type
+                        } else {
+                            let dur = parse_duration_ms(text)
+                            match dur {
+                                .Some(ms) => { duration_ms = .Some(ms) }
+                                .None => {
+                                    let page_type = cand_extract_page_type(run)
+                                    match page_type {
+                                        .Some(pt) => {
+                                            if pt == "MUSIC_PAGE_TYPE_ARTIST" && artists.len() < MAX_ARTISTS {
+                                                artists.push(text.clone())
+                                            } else if pt == "MUSIC_PAGE_TYPE_ALBUM" {
+                                                match album {
+                                                    .None => { album = .Some(text.clone()) }
+                                                    .Some(_) => {},
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            if kind is .Songs && artists.is_empty()
+                                                && !text.contains("plays") && !text.contains("views") {
+                                                artists.push(text.clone())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {},
+            }
+        } else {
+            run_scanning = false
+        }
+    }
+    (artists, album, duration_ms)
+}
+
+/// Parses the explicit badge from a shelf item.
+priv fn cand_parse_explicit_badge(item: std.json.Cursor) -> Option<bool> {
+    let .Some(badges_arr) = obj_field(item, "badges") else { return .None }
+    let badge_scanning = true
+    while badge_scanning {
+        let next_badge = badges_arr.next_elem() catch { std.json.Bad { .. } => break }
+        if next_badge is .Some(badge) {
+            let ibr = obj_field(badge, "musicInlineBadgeRenderer")
+            match ibr {
+                .Some(ibr_c) => {
+                    let icon = obj_field(ibr_c, "icon")
+                    match icon {
+                        .Some(icon_c) => {
+                            let icon_type = str_field(icon_c, "iconType")
+                            match icon_type {
+                                .Some(it) => {
+                                    if it == "MUSIC_EXPLICIT_BADGE" {
+                                        return .Some(true)
+                                    }
+                                }
+                                .None => {},
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        } else {
+            badge_scanning = false
+        }
+    }
+    .None
+}
+
+priv fn cand_parse_music_item(item: std.json.Cursor, kind: CandSearchKind) -> Option<TrackCandidate> {
+    let .Some(pidata) = obj_field(item, "playlistItemData") else { return .None }
+    let .Some(video_id) = str_field(pidata, "videoId") else { return .None }
+    if !wrec_is_video_id(video_id) { return .None }
+
+    let .Some(flex_columns) = obj_field(item, "flexColumns") else { return .None }
+
+    let .Some(col0) = arr_at(flex_columns, 0) else { return .None }
+    let .Some(col0_renderer) = obj_field(col0, "musicResponsiveListItemFlexColumnRenderer") else { return .None }
+    let .Some(col0_text) = obj_field(col0_renderer, "text") else { return .None }
+    let .Some(col0_runs) = obj_field(col0_text, "runs") else { return .None }
+    let .Some(title_run) = arr_at(col0_runs, 0) else { return .None }
+    let .Some(title_text) = str_field(title_run, "text") else { return .None }
+    let title = title_text.trim()
+    if title.is_empty() || title.len() > MAX_TEXT_BYTES { return .None }
+
+    let music_video_type = cand_extract_music_video_type(title_run)
+
+    if kind is .Videos {
+        let is_official = false
+        match music_video_type {
+            .Some(t) => {
+                if t == "MUSIC_VIDEO_TYPE_OMV" || t == "MUSIC_VIDEO_TYPE_ATV" || t == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" {
+                    is_official = true
+                }
+            }
+            .None => {},
+        }
+        if !is_official { return .None }
+    }
+
+    let artists = Vec.new<str>()
+    let album: Option<str> = .None
+    let duration_ms: Option<u64> = .None
+
+    let col1 = arr_at(flex_columns, 1)
+    match col1 {
+        .Some(c1) => {
+            let col1_renderer = obj_field(c1, "musicResponsiveListItemFlexColumnRenderer")
+            match col1_renderer {
+                .Some(c1r) => {
+                    let col1_text = obj_field(c1r, "text")
+                    match col1_text {
+                        .Some(c1t) => {
+                            let (a, al, d) = cand_parse_col1(c1t, kind)
+                            artists = a
+                            album = al
+                            duration_ms = d
+                        }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+
+    let explicit = cand_parse_explicit_badge(item)
+    let explicit_badge = explicit is .Some(true)
+
+    // Edition hints (mirrors the Rust `parse_music_item`): is_video from the
+    // OMV music video type; source_label for art_track / official_audio.
+    let is_video = false
+    match music_video_type {
+        .Some(mvt) => { if mvt == "MUSIC_VIDEO_TYPE_OMV" { is_video = true } }
+        .None => {},
+    }
+    let source_label: Option<str> = .None
+    if !is_video {
+        match music_video_type {
+            .Some(mvt) => {
+                if mvt == "MUSIC_VIDEO_TYPE_ATV" { source_label = .Some("art_track") }
+                else if mvt == "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" { source_label = .Some("official_audio") }
+            }
+            .None => { if album is .Some(_) { source_label = .Some("art_track") } },
+        }
+    }
+    let edition_hints = extract_edition_hints(title, explicit_badge, is_video, source_label)
+    if kind is .Videos {
+        match music_video_type {
+            .Some(mvt) => { if mvt == "MUSIC_VIDEO_TYPE_OMV" { edition_hints.labels.push("official_clip") } }
+            .None => {},
+        }
+    }
+
+    .Some(TrackCandidate {
+        provider_id: video_id,
+        title: title.clone(),
+        artists: artists,
+        album: album,
+        duration_ms: duration_ms,
+        isrc: .None,
+        explicit: explicit,
+        artwork_url: cand_extract_artwork(item),
+        edition_hints: edition_hints,
+    })
+}
+
+// ---- Fallback planning --------------------------------------------------------------------------
+
+priv fn cand_plan_fallback_searches(input: CandInput, primary: CandSearchSpec) -> Vec<CandSearchSpec> {
+    let plan = Vec.new<CandSearchSpec>()
+    let title = input.title.trim()
+    let primary_artist = input.artists[0].trim()
+
+    let isrc = cand_normalize_isrc(input.isrc)
+    match isrc {
+        .Some(code) => {
+            let q = "\"${code}\""
+            if q != primary.query {
+                plan.push(CandSearchSpec { query: q, hl: "en", gl: "US" })
+            }
+        }
+        .None => {},
+    }
+
+    let stripped_title = cand_strip_parentheticals(title)
+    if stripped_title != title {
+        let q = cand_truncate_utf8("${primary_artist} ${stripped_title}", MAX_QUERY_BYTES)
+        if q != primary.query {
+            let dup = for s in plan {
+                if s.query == q { break true }
+            } else { false }
+            if !dup { plan.push(CandSearchSpec { query: q, hl: "en", gl: "US" }) }
+        }
+    }
+
+    match input.album {
+        .Some(alb) => {
+            let album_trimmed = alb.trim()
+            if !album_trimmed.is_empty() && cand_normalize_simple(album_trimmed) != cand_normalize_simple(title) {
+                let base = cand_strip_parentheticals(title)
+                let q = cand_truncate_utf8("${primary_artist} ${base} ${album_trimmed}", MAX_QUERY_BYTES)
+                if q != primary.query {
+                    let dup = for s in plan {
+                        if s.query == q { break true }
+                    } else { false }
+                    if !dup { plan.push(CandSearchSpec { query: q, hl: "en", gl: "US" }) }
+                }
+            }
+        }
+        .None => {},
+    }
+
+    let locale = cand_infer_regional_locale(input)
+    match locale {
+        .Some((hl, gl)) => {
+            if hl != primary.hl || gl != primary.gl {
+                let dup = for s in plan {
+                    if s.query == primary.query && s.hl == hl && s.gl == gl { break true }
+                } else { false }
+                if !dup {
+                    plan.push(CandSearchSpec { query: primary.query.clone(), hl: hl, gl: gl })
+                }
+            }
+        }
+        .None => {},
+    }
+
+    plan
+}
+
+// ---- Merging ------------------------------------------------------------------------------------
+
+priv fn cand_merge_candidates(target: CandNormalizedTarget, move primary: Vec<TrackCandidate>, move fallback_batches: Vec<Vec<TrackCandidate>>, limit: u64) -> Vec<TrackCandidate> {
+    let capped = if limit < 1 { 1 } else if limit > 50 { 50 } else { limit }
+    let out = Vec.new<TrackCandidate>()
+    let seen = Vec.new<str>()
+
+    let fallback_hits = Vec.new<TrackCandidate>()
+    let fallback_rest = Vec.new<TrackCandidate>()
+    for batch in move fallback_batches {
+        for cand in move batch {
+            if cand_is_candidate_plausible(target, cand) {
+                fallback_hits.push(cand)
+            } else {
+                fallback_rest.push(cand)
+            }
+        }
+    }
+
+    // Concatenate in priority order: fallback_hits, primary, fallback_rest.
+    // Dedup by provider_id, capped at `limit`.
+    for cand in move fallback_hits {
+        if out.len() >= capped { break }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
+        if !already {
+            seen.push(cand.provider_id.clone())
+            out.push(cand)
+        }
+    }
+    for cand in move primary {
+        if out.len() >= capped { break }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
+        if !already {
+            seen.push(cand.provider_id.clone())
+            out.push(cand)
+        }
+    }
+    for cand in move fallback_rest {
+        if out.len() >= capped { break }
+        let already = for id in seen {
+            if id == cand.provider_id { break true }
+        } else { false }
+        if !already {
+            seen.push(cand.provider_id.clone())
+            out.push(cand)
+        }
+    }
+    out
+}
+
+// ---- Score-based ranking ------------------------------------------------------------------------
+
+priv fn cand_score_candidate(target: CandNormalizedTarget, cand: TrackCandidate) -> i64 {
+    let score: i64 = 0
+
+    let c_norm = cand_normalize_simple(cand.title)
+    if c_norm == target.title_norm { score += 100 }
+    else if c_norm == target.title_base_norm { score += 80 }
+    else if cand_title_plausible_target(target, cand.title) { score += 40 }
+
+    let cand_artist_norm = std.text.with_capacity(128)
+    for a in cand.artists {
+        cand_artist_norm.push(cand_normalize_simple(a))
+        cand_artist_norm.push(" ")
+    }
+    if cand_artist_norm.contains(target.primary_artist_norm) { score += 50 }
+
+    match target.duration_ms {
+        .Some(t) => {
+            match cand.duration_ms {
+                .Some(c) => {
+                    if c > 0 {
+                        let diff = if t > c { t - c } else { c - t }
+                        if diff <= 2_000 { score += 30 }
+                        else if diff <= 5_000 { score += 20 }
+                        else if diff <= 15_000 { score += 10 }
+                    }
+                }
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+
+    score
+}
+
+priv fn cand_rank_candidates(target: CandNormalizedTarget, move candidates: Vec<TrackCandidate>) -> Vec<TrackCandidate> {
+    let cands = candidates
+    cands.sort_by({ a, b =>
+        let sa = cand_score_candidate(target, a)
+        let sb = cand_score_candidate(target, b)
+        if sa > sb { std.Ordering.Less } else if sa < sb { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    cands
+}
+
+// ---- Result encoding ----------------------------------------------------------------------------
+
+priv fn cand_encode_candidates_result(candidates: Vec<TrackCandidate>) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("{\"candidates\":[")
+    let first = true
+    for c in candidates {
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(c))
+    }
+    out.push("]}")
+    out
+}
+
+// ---- Main handler --------------------------------------------------------------------------------
+
+/// Handles a `candidates` invocation: parses the input JSON, runs the
+/// bounded multi-query search strategy, and returns the CONTRACT.md
+/// candidates result JSON (`{"candidates":[...]}`).
+///
+/// Pure and injectable: `fetch` scripts the HTTP layer in tests; production
+/// passes a closure backed by `innertube_post_json`. `visitor` carries the
+/// cached visitorData (R2). Returns `no_match` when no valid candidate
+/// survives; upstream errors (429/5xx/malformed) propagate as typed
+/// PluginErrors — never an empty `ok`.
+pub fn handle_candidates(input_json: str, visitor: Option<str>, now_epoch_secs: Option<i64>, fetch: HttpReq -> HttpRes) -> Result<str, vehicoule.sdk.contract.PluginError> {
+    let input = cand_parse_candidates_input(input_json)?
+    let target = cand_make_normalized_target(input)
+
+    if input.verification_only {
+        let query = cand_truncate_utf8("${input.title} ${input.artists[0]}", MAX_QUERY_BYTES)
+        let locale = cand_infer_regional_locale(input)
+        let hl = "en"
+        let gl = "US"
+        match locale {
+            .Some((l_hl, l_gl)) => { hl = l_hl; gl = l_gl }
+            .None => {},
+        }
+        let candidates = web_search_candidates(query, hl, gl, now_epoch_secs, fetch)?
+        return .Ok(cand_encode_candidates_result(candidates))
+    }
+
+    let title = input.title.trim()
+    let primary_artist = input.artists[0].trim()
+    let limit = input.limit
+
+    let primary_query = cand_truncate_utf8("${primary_artist} ${title}", MAX_QUERY_BYTES)
+    let primary_spec = CandSearchSpec { query: primary_query, hl: "en", gl: "US" }
+
+    let primary_cands = cand_innertube_search(primary_spec.query, limit, primary_spec.hl, primary_spec.gl, .Songs, visitor, now_epoch_secs, fetch)?
+    if cand_has_plausible_candidate(target, primary_cands) {
+        return .Ok(cand_encode_candidates_result(primary_cands))
+    }
+
+    let fallbacks = cand_plan_fallback_searches(input, primary_spec)
+    let locale = cand_infer_regional_locale(input)
+    let video_hl = "en"
+    let video_gl = "US"
+    match locale {
+        .Some((l_hl, l_gl)) => { video_hl = l_hl; video_gl = l_gl }
+        .None => {},
+    }
+
+    let fallback_batches = Vec.new<Vec<TrackCandidate>>()
+    let fallback_error: Option<vehicoule.sdk.contract.PluginError> = .None
+    let calls_used: u64 = 1
+    let found_plausible = false
+
+    let max_fallback_songs = MAX_CANDIDATE_SEARCH_CALLS - 2
+    let fb_count: u64 = 0
+    for spec in fallbacks {
+        if fb_count >= max_fallback_songs { break }
+        if calls_used >= MAX_CANDIDATE_SEARCH_CALLS { break }
+        let result = cand_innertube_search(spec.query, limit, spec.hl, spec.gl, .Songs, visitor, now_epoch_secs, fetch)
+        calls_used += 1
+        fb_count += 1
+        match result {
+            .Ok(batch) => {
+                let found = cand_has_plausible_candidate(target, batch)
+                fallback_batches.push(batch)
+                if found { found_plausible = true; break }
+            }
+            .Err(e) => {
+                if e.code == vehicoule.sdk.contract.ErrorCode.RateLimited {
+                    if primary_cands.is_empty() && fallback_batches.is_empty() {
+                        return .Err(e)
+                    }
+                    break
+                }
+                match fallback_error {
+                    .None => { fallback_error = .Some(e) }
+                    .Some(_) => {},
+                }
+            }
+        }
+    }
+
+    if !found_plausible && calls_used < MAX_CANDIDATE_SEARCH_CALLS {
+        let has_duration = false
+        match input.duration_ms {
+            .Some(d) => { if d > 0 { has_duration = true } }
+            .None => {},
+        }
+        if has_duration {
+            let video_result = cand_innertube_search(primary_spec.query, SEARCH_SHELF_LIMIT, video_hl, video_gl, .Videos, visitor, now_epoch_secs, fetch)
+            calls_used += 1
+            match video_result {
+                .Ok(batch) => {
+                    let found = cand_has_plausible_candidate(target, batch)
+                    fallback_batches.push(batch)
+                    if found { found_plausible = true }
+                }
+                .Err(e) => {
+                    if e.code == vehicoule.sdk.contract.ErrorCode.RateLimited {
+                        if primary_cands.is_empty() && fallback_batches.is_empty() {
+                            return .Err(e)
+                        }
+                    } else {
+                        match fallback_error {
+                            .None => { fallback_error = .Some(e) }
+                            .Some(_) => {},
+                        }
+                    }
+                }
+            }
+        } else {
+            let web_query = cand_truncate_utf8("${title} ${primary_artist}", MAX_QUERY_BYTES)
+            let web_result = web_search_candidates(web_query, video_hl, video_gl, now_epoch_secs, fetch)
+            calls_used += 1
+            match web_result {
+                .Ok(batch) => {
+                    if !batch.is_empty() {
+                        fallback_batches.push(batch)
+                        found_plausible = true
+                    }
+                }
+                .Err(e) => {
+                    match fallback_error {
+                        .None => { fallback_error = .Some(e) }
+                        .Some(_) => {},
+                    }
+                }
+            }
+        }
+    }
+
+    let merged = cand_merge_candidates(target, move primary_cands, move fallback_batches, limit)
+
+    if merged.is_empty() {
+        match fallback_error {
+            .Some(err) => { return .Err(err) }
+            .None => {
+                return .Err(vehicoule.sdk.contract.PluginError.no_match("No matching candidates found"))
+            }
+        }
+    }
+
+    let ranked = cand_rank_candidates(target, move merged)
+    .Ok(cand_encode_candidates_result(ranked))
+}

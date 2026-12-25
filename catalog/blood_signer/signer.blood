@@ -1,0 +1,129 @@
+namespace vehicoule.catalog.signer
+
+// Ed25519 catalog signer/verifier (mirror of catalog/stage.mjs and
+// vehicoule-trust sign_document / verify).
+//
+// Signing message: domain_prefix || canonical_json(signed_payload)
+//   - keys domain prefix:  "vehicoule-catalog-keys-v1\n"
+//   - index domain prefix: "vehicoule-catalog-index-v1\n"
+//
+// keyId         = lowercase hex of first 8 bytes of SHA-256(raw 32-byte public key)
+// documentDigest = lowercase hex SHA-256 of the signing message
+//
+// WARNING: std.crypto is documented unaudited pre-alpha. This module is for
+// dev/experimentation alongside stage.mjs, not for production trust decisions.
+
+// ---- Constants -----------------------------------------------------------------
+
+pub const KEYS_DOMAIN_PREFIX: str = "vehicoule-catalog-keys-v1\n"
+pub const INDEX_DOMAIN_PREFIX: str = "vehicoule-catalog-index-v1\n"
+
+// ---- Key helpers -----------------------------------------------------------------
+
+/// Derive the raw 32-byte Ed25519 public key from a 32-byte seed.
+pub fn public_key_from_seed(seed: [u8; 32]) -> [u8; 32] {
+    std.crypto.ed25519_public(seed)
+}
+
+/// keyId = lowercase hex of first 8 bytes of SHA-256(raw 32-byte public key).
+pub fn key_id_from_public_key(pub_key: [u8; 32]) -> str {
+    let hash = std.crypto.sha256(pub_key)
+    std.enc.hex_str(hash[0..8])
+}
+
+/// Generate a fresh random Ed25519 seed (needs std.sys.Random).
+pub fn generate_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    try {
+        std.crypto.ed25519_keygen()?
+    } catch {
+        std.os.Errno { .. } => fail std.os.Errno { code: 0 }
+    }
+}
+
+// ---- Digest ------------------------------------------------------------------------
+
+/// documentDigest = lowercase hex SHA-256 of (domain_prefix || canonical_json).
+pub fn document_digest(domain_prefix: str, canonical_bytes: [u8]) -> str {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(domain_prefix)
+    msg.push_bytes(canonical_bytes)
+    let hash = std.crypto.sha256(msg.view_of())
+    std.enc.hex_str(hash)
+}
+
+// ---- Signing ------------------------------------------------------------------------
+
+/// Build the signing message: domain_prefix || canonical_json.
+pub fn signing_message(domain_prefix: str, canonical_bytes: [u8]) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(domain_prefix)
+    msg.push_bytes(canonical_bytes)
+    msg
+}
+
+/// Sign a canonical payload with an Ed25519 seed. Returns the 64-byte signature.
+pub fn sign_canonical(domain_prefix: str, canonical_bytes: [u8], seed: [u8; 32]) -> [u8; 64] {
+    let msg = signing_message(domain_prefix, canonical_bytes)
+    std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+}
+
+/// Verify an Ed25519 signature over a canonical payload.
+pub fn verify_canonical(domain_prefix: str, canonical_bytes: [u8], pub_key: [u8; 32], signature: [u8; 64]) -> bool {
+    let msg = signing_message(domain_prefix, canonical_bytes)
+    let check = std.crypto.ed25519_verify_bytes(pub_key, msg.view_of(), signature)
+    check == .Valid
+}
+
+// ---- Document sign/verify (structured) -------------------------------------------------
+
+/// A signature entry as it appears in keys.json / index.json.
+pub struct SignatureEntry {
+    pub key_id: str
+    pub alg: str
+    pub sig_b64: str
+}
+
+/// A signed document: { signed: <payload>, signatures: [SignatureEntry] }.
+pub struct SignedDocument {
+    pub signed: Json
+    pub signatures: Vec<SignatureEntry>
+}
+
+/// Sign a payload and wrap it in a SignedDocument with a single signature entry.
+pub fn sign_document(domain_prefix: str, move payload: Json, seed: [u8; 32]) -> SignedDocument fails { CanonicalError } {
+    let canonical = canonical_json(payload)?
+    let pub_key = public_key_from_seed(seed)
+    let key_id = key_id_from_public_key(pub_key)
+    let sig = sign_canonical(domain_prefix, canonical.view_of(), seed)
+    let sig_b64 = std.enc.base64_str(sig, .Standard)
+    let entries = Vec.new<SignatureEntry>()
+    entries.push(SignatureEntry { key_id: key_id, alg: "ed25519", sig_b64: sig_b64 })
+    SignedDocument { signed: payload, signatures: entries }
+}
+
+/// Verify a SignedDocument against a public key and expected keyId.
+/// Returns true if any signature entry matches and verifies.
+pub fn verify_document(doc: SignedDocument, domain_prefix: str, pub_key_b64: str, expected_key_id: str) -> bool fails { CanonicalError } {
+    let canonical = canonical_json(doc.signed)?
+    // Decode the base64 public key into a fixed 32-byte array.
+    let pub_key: [u8; 32] = [0u8; 32]
+    let pub_bytes = std.bytes.of_str(pub_key_b64)
+    let pub_n = std.enc.base64_decode_into(pub_bytes.view_of(), .Standard, mut pub_key) catch {
+        std.Malformed { .. } => return false
+    }
+    if pub_n != 32 { return false }
+    let msg = signing_message(domain_prefix, canonical.view_of())
+    for entry in doc.signatures {
+        if entry.alg != "ed25519" { continue }
+        if entry.key_id != expected_key_id { continue }
+        let sig: [u8; 64] = [0u8; 64]
+        let sig_bytes = std.bytes.of_str(entry.sig_b64)
+        let sig_n = std.enc.base64_decode_into(sig_bytes.view_of(), .Standard, mut sig) catch {
+            std.Malformed { .. } => continue
+        }
+        if sig_n != 64 { continue }
+        let check = std.crypto.ed25519_verify_bytes(pub_key, msg.view_of(), sig)
+        if check == .Valid { return true }
+    }
+    false
+}

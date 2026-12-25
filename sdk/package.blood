@@ -1,0 +1,15 @@
+Package {
+    name: "vehicoule-plugin-sdk"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "vehicoule_invoke",
+            "vpl_alloc", "vpl_free", "vpl_length", "vpl_length_unsafe",
+            "vpl_load_u8", "vpl_load_u64", "vpl_store_u8", "vpl_store_u64",
+            "vpl_input_length", "vpl_input_load_u8", "vpl_input_load_u64",
+            "vpl_output_set", "vpl_error_set",
+            "vpl_http_request", "vpl_http_status_code", "vpl_http_headers",
+        ]
+        common: Link { c_sources: ["host.c"] }
+    } }
+}

@@ -1,0 +1,39 @@
+{
+  "specVersion": 1,
+  "id": "ytm-search-rate-limited",
+  "pluginId": "org.vehicoule.ytm",
+  "title": "YTM search 429 + Retry-After: 12 -> rate_limited with retryAfterMs 12000",
+  "description": "C1 / G2. An InnerTube search answered 429 with 'Retry-After: 12' (delta-seconds) must map to rate_limited with retryAfterMs 12000 (12 s x 1000, under the 3600000 ms cap) and providerCode HTTP_429, after exactly one request. Upstream error text is not echoed.",
+  "auditRefs": ["C1", "G2"],
+  "invocation": {
+    "contractVersion": "1.1",
+    "method": "search",
+    "params": {
+      "query": "Queen Bohemian Rhapsody",
+      "universe": "music",
+      "kind": "track"
+    }
+  },
+  "exchanges": [
+    {
+      "method": "POST",
+      "url": "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+      "bodyContains": ["\"query\":\"Queen Bohemian Rhapsody\""],
+      "statusCode": 429,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8",
+        "retry-after": "12"
+      },
+      "body": "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}"
+    }
+  ],
+  "expect": {
+    "ok": false,
+    "error": {
+      "code": "rate_limited",
+      "providerCode": "HTTP_429",
+      "retryAfterMs": 12000
+    },
+    "httpRequestCount": 1
+  }
+}

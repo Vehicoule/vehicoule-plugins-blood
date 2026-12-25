@@ -1,0 +1,153 @@
+namespace vehicoule.sdk.text
+
+// Shared text normalization helpers for Vehicoule Blood plugins.
+//
+// Extracted from plugins/lrclib/lrclib.blood (normalize / credits / to_lower_char /
+// is_whitespace) and plugins/ytm/common.blood (ascii_lower) so both plugins
+// share one tested implementation.
+//
+// normalize() folds ASCII + Latin-1 Supplement + Latin Extended-A exactly like
+// Rust's char::to_lowercase (verified exhaustively for U+0000..=U+017F,
+// including the U+0130 two-scalar expansion). Code points at U+0180 and above
+// are left unfolded where Rust would fold them (Latin Extended-B, Greek,
+// Cyrillic, ...): a safe-direction approximation that can only reject matches
+// the reference would accept, never accept ones it would reject. The
+// whitespace set matches Rust's char::is_whitespace exactly.
+//
+// Blood 0.0.22's std.text has no `lower` function (verified via
+// `blood map --sig 'std.text.*'`), so the exact manual table is kept here.
+
+// ---- Word-level collaboration separators ------------------------------------------
+
+/// Word-level collaboration separators, in the Rust reference's order.
+pub const WORD_SEPS: [str; 9] = ["&", "and", "feat.", "feat", "ft.", "featuring", "with", "x", "vs."]
+
+// ---- Unicode whitespace -------------------------------------------------------------
+
+/// Unicode White_Space, matching Rust's char::is_whitespace exactly.
+pub fn is_whitespace(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+// ---- Lowercase mapping ----------------------------------------------------------------
+
+/// Single-scalar lowercase, exact vs Rust's char::to_lowercase for
+/// U+0000..=U+017F (ASCII, Latin-1 Supplement, Latin Extended-A). Higher code
+/// points pass through unfolded (see the header note).
+pub fn to_lower_char(c: u32) -> u32 {
+    if c >= 0x41 && c <= 0x5A { return c + 0x20 }
+    if c >= 0xC0 && c <= 0xD6 { return c + 0x20 }
+    if c >= 0xD8 && c <= 0xDE { return c + 0x20 }
+    if c >= 0x100 && c <= 0x12F && c % 2 == 0 && c != 0x130 { return c + 1 }
+    if c >= 0x132 && c <= 0x137 && c % 2 == 0 { return c + 1 }
+    if c >= 0x139 && c <= 0x148 && c % 2 == 1 { return c + 1 }
+    if c >= 0x14A && c <= 0x177 && c % 2 == 0 { return c + 1 }
+    if c == 0x178 { return 0xFF }
+    if c >= 0x179 && c <= 0x17E && c % 2 == 1 { return c + 1 }
+    c
+}
+
+/// Pushes the lowercase form of one scalar; U+0130 expands to two scalars
+/// exactly like Rust's to_lowercase.
+pub fn push_lower(mut out: str, c: u32) {
+    if c == 0x130 {
+        std.text.push_scalar(mut out, 0x69)
+        std.text.push_scalar(mut out, 0x307)
+        return
+    }
+    std.text.push_scalar(mut out, to_lower_char(c))
+}
+
+/// ASCII-only lowercase (mirrors Rust's `to_ascii_lowercase`). Used by the
+/// YTM plugin for case-insensitive cue detection on ASCII text.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_scalar((b + 32).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    out
+}
+
+// ---- Normalization ---------------------------------------------------------------------
+
+/// Normalized comparison form: Unicode lowercase, whitespace collapsed to
+/// single spaces. No other folding (mirrors the Rust reference).
+pub fn normalize(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let pushed = false
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = std.text.decode_char(s, i)
+        if is_whitespace(d.c) {
+            i += d.len
+        } else {
+            if pushed { out.push(" ") }
+            pushed = true
+            let in_word = true
+            while in_word && i < len {
+                let d2 = std.text.decode_char(s, i)
+                if is_whitespace(d2.c) {
+                    in_word = false
+                } else {
+                    push_lower(mut out, d2.c)
+                    i += d2.len
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Credits decomposition ---------------------------------------------------------------
+
+/// Normalized artist credit split into its explicit collaboration components
+/// in a single pass (mirrors the Rust reference byte-for-byte).
+pub fn credits(s: str) -> Vec<str> {
+    let n = normalize(s)
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let len = n.len()
+    while i < len {
+        let b = n.byte(i)
+        let sep: Option<(u64, u64)> = .None
+        if b == ',' || b == ';' || b == '/' {
+            sep = .Some((i, i + 1))
+        } else {
+            let leading_space = i == 0 || n.byte(i - 1) == ' '
+            if leading_space {
+                for word_sep in WORD_SEPS {
+                    if std.text.matches_at(n, i, word_sep) {
+                        let after = i + word_sep.len()
+                        if after == len || n.byte(after) == ' ' {
+                            let consume_from = if i > 0 { i - 1 } else { i }
+                            let consume_to = if after < len { after + 1 } else { after }
+                            sep = .Some((consume_from, consume_to))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if sep is .Some((seg_end, next_start)) {
+            let part = n[start..seg_end].trim()
+            if !part.is_empty() { out.push(part) }
+            start = next_start
+            i = next_start
+        } else {
+            let d = std.text.decode_char(n, i)
+            i += d.len
+        }
+    }
+    let tail = n[start..len].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}

@@ -1,0 +1,206 @@
+namespace vehicoule.catalog.signer
+
+// CLI entry point for the Blood catalog signer.
+//
+// Commands:
+//   self-test  Run an in-memory sign/verify/tamper round-trip using the same
+//              code paths as the byte-exact test vectors.
+//   verify     Verify a signed document (placeholder — reads from stdin).
+//
+// WARNING: std.crypto is unaudited pre-alpha. For dev/experimentation only.
+
+priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        std.sys.Stdio.write_out("\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Deterministic seed for the self-test (32 bytes of 0x42).
+priv fn seed_for_self_test() -> [u8; 32] {
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        arr[i] = 0x42u8
+    }
+    arr
+}
+
+/// Run the self-test: sign a payload, verify it, then confirm tamper rejection.
+priv fn self_test() -> u8 needs { std.sys.Stdio } {
+    let failures = 0u64
+
+    // Build a small payload exercising strings, integers, arrays, and nested objects.
+    let inner = Vec.new<JsonEntry>()
+    inner.push(JsonEntry { key: "alg", value: .Str("ed25519") })
+    inner.push(JsonEntry { key: "role", value: .Str("root") })
+
+    let keys = Vec.new<Json>()
+    keys.push(.Object(inner))
+
+    let top = Vec.new<JsonEntry>()
+    top.push(JsonEntry { key: "type", value: .Str("keys") })
+    top.push(JsonEntry { key: "schemaVersion", value: .Int(1) })
+    top.push(JsonEntry { key: "keys", value: .Array(keys) })
+    let payload = Json.Object(top)
+
+    // Sign with a deterministic test seed.
+    let seed = seed_for_self_test()
+    let pub_key = public_key_from_seed(seed)
+    let pub_b64 = std.enc.base64_str(pub_key, .Standard)
+    let expected_key_id = key_id_from_public_key(pub_key)
+
+    let doc = sign_document(KEYS_DOMAIN_PREFIX, payload, seed) catch {
+        CanonicalError.DuplicateKey { .. } => {
+            write_line("FAIL: unexpected DuplicateKey")
+            return 1
+        },
+        CanonicalError.UnsafeInteger { .. } => {
+            write_line("FAIL: unexpected UnsafeInteger")
+            return 1
+        },
+    }
+
+    // Extract what we need from the document before any moves.
+    let entry = doc.signatures.get_view(0)
+    if entry is .None {
+        write_line("FAIL: no signature entry")
+        return 1
+    }
+    let entry_key_id = ""
+    let entry_alg = ""
+    let entry_sig_b64 = ""
+    if entry is .Some(e) {
+        entry_key_id = e.key_id.clone()
+        entry_alg = e.alg.clone()
+        entry_sig_b64 = e.sig_b64.clone()
+    }
+
+    // Check signature entry shape.
+    if entry_alg == "ed25519" && entry_key_id.len() == 16 && entry_sig_b64.len() > 0 {
+        write_line("PASS: sign_document produced a well-formed signature entry")
+    } else {
+        write_line("FAIL: malformed signature entry")
+        failures += 1
+    }
+
+    // key_id_from_public_key must match the signature entry keyId.
+    if expected_key_id == entry_key_id {
+        write_line("PASS: key_id_from_public_key matches signature entry keyId")
+    } else {
+        write_line("FAIL: key_id mismatch")
+        failures += 1
+    }
+
+    // Compute canonical form and digest (exercises canonical_json + document_digest).
+    let canonical = canonical_json(doc.signed) catch {
+        CanonicalError.DuplicateKey { .. } => {
+            write_line("FAIL: canonical_json DuplicateKey")
+            return 1
+        },
+        CanonicalError.UnsafeInteger { .. } => {
+            write_line("FAIL: canonical_json UnsafeInteger")
+            return 1
+        },
+    }
+    let digest = document_digest(KEYS_DOMAIN_PREFIX, canonical.view_of())
+    if digest.len() == 64 {
+        write_line("PASS: document_digest produces a 64-char hex string")
+    } else {
+        write_line("FAIL: document_digest length")
+        failures += 1
+    }
+
+    // Verify the document against the derived public key.
+    let ok = verify_document(doc, KEYS_DOMAIN_PREFIX, pub_b64, entry_key_id) catch {
+        CanonicalError.DuplicateKey { .. } => false,
+        CanonicalError.UnsafeInteger { .. } => false,
+    }
+    if ok {
+        write_line("PASS: verify_document accepts the fresh signature")
+    } else {
+        write_line("FAIL: verify_document rejected the fresh signature")
+        failures += 1
+    }
+
+    // Direct sign_canonical / verify_canonical round-trip.
+    let direct_sig = sign_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), seed)
+    if verify_canonical(KEYS_DOMAIN_PREFIX, canonical.view_of(), pub_key, direct_sig) {
+        write_line("PASS: verify_canonical accepts a direct signature")
+    } else {
+        write_line("FAIL: verify_canonical rejected a direct signature")
+        failures += 1
+    }
+
+    // Tamper: flip a signature byte and confirm rejection.
+    let sig_bytes = std.bytes.of_str(entry_sig_b64)
+    let sig_raw = std.enc.base64_decode_vec(sig_bytes.view_of(), .Standard) catch {
+        std.Malformed { .. } => Vec.new<u8>()
+    }
+    if sig_raw.len() == 64 {
+        let tampered_sig: [u8; 64] = [0u8; 64]
+        for i in 0..64 {
+            let b = sig_raw.get_cloned(i)
+            if b is .Some(v) { tampered_sig[i] = v }
+        }
+        tampered_sig[0] = tampered_sig[0] ^ 0xFFu8
+        let tampered_b64 = std.enc.base64_str(tampered_sig, .Standard)
+
+        // Rebuild the payload for a fresh document (the original was moved into verify_document).
+        let inner2 = Vec.new<JsonEntry>()
+        inner2.push(JsonEntry { key: "alg", value: .Str("ed25519") })
+        inner2.push(JsonEntry { key: "role", value: .Str("root") })
+        let keys2 = Vec.new<Json>()
+        keys2.push(.Object(inner2))
+        let top2 = Vec.new<JsonEntry>()
+        top2.push(JsonEntry { key: "type", value: .Str("keys") })
+        top2.push(JsonEntry { key: "schemaVersion", value: .Int(1) })
+        top2.push(JsonEntry { key: "keys", value: .Array(keys2) })
+        let payload2 = Json.Object(top2)
+
+        let bad_entries = Vec.new<SignatureEntry>()
+        bad_entries.push(SignatureEntry { key_id: entry_key_id, alg: "ed25519", sig_b64: tampered_b64 })
+        let bad_doc = SignedDocument { signed: payload2, signatures: bad_entries }
+        let bad_ok = verify_document(bad_doc, KEYS_DOMAIN_PREFIX, pub_b64, expected_key_id) catch {
+            CanonicalError.DuplicateKey { .. } => false,
+            CanonicalError.UnsafeInteger { .. } => false,
+        }
+        if !bad_ok {
+            write_line("PASS: tampered signature is rejected")
+        } else {
+            write_line("FAIL: tampered signature was accepted")
+            failures += 1
+        }
+    }
+
+    if failures == 0 {
+        write_line("self-test: all checks passed")
+        0
+    } else {
+        write_line("self-test: FAILED")
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let arg0 = std.sys.Env.arg(0)
+        if arg0 is .None {
+            write_line("usage: signer <self-test|verify>")
+            return 1
+        }
+        let cmd = arg0.unwrap_or("")
+        if cmd == "self-test" {
+            return self_test()
+        }
+        if cmd == "verify" {
+            write_line("verify: reads a signed document from stdin (not yet implemented)")
+            return 0
+        }
+        write_line("unknown command — expected self-test or verify")
+        1
+    }
+}
